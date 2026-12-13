@@ -138,11 +138,17 @@ jobs:
           path: ${{ env.LibrariesPath }}
           key: ${{ runner.OS }}-${{ matrix.arch }}-libs-${{ env.CACHE_KEY }}
           restore-keys: ${{ runner.OS }}-${{ matrix.arch }}-libs-
+      
+      - name: Patch yanked serde version.
+        shell: bash
+        run: |
+          sed -i 's|cargo add --path ..\\wallet-engine|sed -i "s/=1.0.229/1.0/g" ..\\\\wallet-engine\\\\Cargo.toml \&\& cargo add --path ..\\\\wallet-engine|g' "$TBUILD/$REPO_NAME/$PREPARE_PATH"
 
       - name: Libraries.
         run: |
           set CARGO_INCREMENTAL=0
           %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-release silent
+
 
       - name: Read configuration matrix.
         shell: bash
