@@ -138,11 +138,18 @@ jobs:
           path: ${{ env.LibrariesPath }}
           key: ${{ runner.OS }}-${{ matrix.arch }}-libs-${{ env.CACHE_KEY }}
           restore-keys: ${{ runner.OS }}-${{ matrix.arch }}-libs-
-      
+
       - name: Patch yanked serde version.
-        shell: bash
+        shell: pwsh
         run: |
-          sed -i 's|cargo add --path ..\\wallet-engine|sed -i "s/=1.0.229/1.0/g" ..\\\\wallet-engine\\\\Cargo.toml \&\& cargo add --path ..\\\\wallet-engine|g' "$TBUILD/$REPO_NAME/$PREPARE_PATH"
+          python -c @"
+          p = r'$env:TBUILD\$env:REPO_NAME\Telegram\build\prepare\prepare.py'
+          s = open(p, encoding='utf-8').read()
+          old = \"'cargo', 'add', '--path', r'..\\\\wallet-engine'\"
+          new = \"'python', '-c', \\\"import pathlib; f=pathlib.Path(r'..\\\\wallet-engine\\\\Cargo.toml'); f.write_text(f.read_text().replace('=1.0.229', '1.0')); import subprocess; subprocess.run(['cargo','add','--path',r'..\\\\wallet-engine'], check=True)\\\"\"
+          assert old in s, 'Pattern not found!'
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new))
+          "@
 
       - name: Libraries.
         run: |
