@@ -142,7 +142,7 @@ jobs:
       - name: Patch yanked serde version.
         shell: bash
         run: |
-          python -c '
+          python - << 'EOF'
           import os
           q = chr(39)
           p = os.path.join(os.environ["TBUILD"], os.environ["REPO_NAME"], "Telegram", "build", "prepare", "prepare.py")
@@ -151,11 +151,8 @@ jobs:
           fix = f"python -c \"import pathlib; f=pathlib.Path({q}../wallet-engine/Cargo.toml{q}); f.write_text(f.read_text().replace({q}=1.0.229{q}, {q}1.0{q}))\" && " + target
           assert target in s, "Not found"
           open(p, "w", encoding="utf-8").write(s.replace(target, fix, 1))
-          '
-
-          '
-
-
+          print("PATCHED SUCCESSFULLY!")
+          EOF
 
 
       - name: Libraries.
