@@ -144,13 +144,15 @@ jobs:
         run: |
           python -c '
           import os
+          q, b = chr(39), chr(92)
           p = os.path.join(os.environ["TBUILD"], os.environ["REPO_NAME"], "Telegram", "build", "prepare", "prepare.py")
           s = open(p, encoding="utf-8").read()
-          old = "'\''cargo'\'', '\''add'\'', '\''--path'\'', r'\''..\\wallet-engine'\''"
-          new = "'\''python'\'', '\''-c'\'', \"import pathlib; f=pathlib.Path(r'\''..\\\\wallet-engine\\\\Cargo.toml'\''); f.write_text(f.read_text().replace('\''=1.0.229'\'', '\''1.0'\'')); import subprocess; subprocess.run(['\''cargo'\'','\''add'\'','\''--path'\'',r'\''..\\\\wallet-engine'\''], check=True)\""
+          old = f"{q}cargo{q}, {q}add{q}, {q}--path{q}, r{q}..{b}wallet-engine{q}"
+          new = f"{q}python{q}, {q}-c{q}, {q}import pathlib, subprocess; f=pathlib.Path(r\"..{b}wallet-engine{b}Cargo.toml\"); f.write_text(f.read_text().replace(\"=1.0.229\", \"1.0\")); subprocess.run([\"cargo\",\"add\",\"--path\",r\"..{b}wallet-engine\"], check=True){q}"
           assert old in s, "Pattern not found!"
           open(p, "w", encoding="utf-8").write(s.replace(old, new))
           '
+
 
 
       - name: Libraries.
