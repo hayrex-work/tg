@@ -24,6 +24,7 @@ jobs:
       UPLOAD_ARTIFACT: ${{ inputs.only_cache && 'false' || 'true' }}
       ONLY_CACHE: ${{ inputs.only_cache && 'true' || 'false' }}
       PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+      CL: "/MP2 /Zm200"
 
     defaults:
       run:
