@@ -143,19 +143,16 @@ jobs:
         shell: bash
         run: |
           python -c '
-          import os, re
+          import os
+          q = chr(39)
           p = os.path.join(os.environ["TBUILD"], os.environ["REPO_NAME"], "Telegram", "build", "prepare", "prepare.py")
           s = open(p, encoding="utf-8").read()
-          for line in s.splitlines():
-              if "wallet-engine" in line and "add" in line:
-                  print("FOUND:", line)
-          s_new, n = re.subn(
-              r"([\"\x27]cargo[\"\x27],\s*[\"\x27]add[\"\x27],\s*[\"\x27]--path[\"\x27],\s*r?[\"\x27]\.\.[\\/]wallet-engine[\"\x27])",
-              r"\"\x27python\x27, \x27-c\x27, \x27import pathlib, subprocess; f=pathlib.Path(r\"../wallet-engine/Cargo.toml\"); f.write_text(f.read_text().replace(\"=1.0.229\", \"1.0\")); subprocess.run([\"cargo\",\"add\",\"--path\",r\"../wallet-engine\"], check=True)\x27\"",
-              s
-          )
-          assert n > 0, "Pattern not found!"
-          open(p, "w", encoding="utf-8").write(s_new)
+          target = "cargo add --path ..\\\\wallet-engine"
+          fix = f"python -c \"import pathlib; f=pathlib.Path({q}../wallet-engine/Cargo.toml{q}); f.write_text(f.read_text().replace({q}=1.0.229{q}, {q}1.0{q}))\" && " + target
+          assert target in s, "Not found"
+          open(p, "w", encoding="utf-8").write(s.replace(target, fix, 1))
+          '
+
           '
 
 
