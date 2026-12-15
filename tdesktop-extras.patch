@@ -1,0 +1,3887 @@
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index f5d372a..e32851b 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -1094,6 +1094,26 @@ PRIVATE
+     export/view/export_view_settings.h
+     export/view/export_view_top_bar.cpp
+     export/view/export_view_top_bar.h
++    extras/extras_dc.cpp
++    extras/extras_dc.h
++    extras/extras_deleted.cpp
++    extras/extras_deleted.h
++    extras/extras_menu.cpp
++    extras/extras_menu.h
++    extras/extras_merge.h
++    extras/extras_session.cpp
++    extras/extras_session.h
++    extras/extras_settings.cpp
++    extras/extras_settings.h
++    extras/extras_settings_box.cpp
++    extras/extras_settings_box.h
++    extras/extras_text.cpp
++    extras/extras_text.h
++    extras/extras_ttl.cpp
++    extras/extras_ttl.h
++    extras/plugins/extras_plugins.cpp
++    extras/plugins/extras_plugins.h
++    extras/plugins/sdk/tgx_plugin.h
+     history/admin_log/history_admin_log_filter.cpp
+     history/admin_log/history_admin_log_filter.h
+     history/admin_log/history_admin_log_inner.cpp
+diff --git a/Telegram/SourceFiles/core/application.cpp b/Telegram/SourceFiles/core/application.cpp
+index ac895b2..5caf0f6 100644
+--- a/Telegram/SourceFiles/core/application.cpp
++++ b/Telegram/SourceFiles/core/application.cpp
+@@ -13,6 +13,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_message_reactions.h"
+ #include "data/data_session.h"
+ #include "data/data_download_manager.h"
++#include "extras/extras_settings.h"
+ #include "base/battery_saving.h"
+ #include "base/event_filter.h"
+ #include "base/invoke_queued.h"
+@@ -276,6 +277,8 @@ Application::~Application() {
+ 		Local::writeSettings();
+ 	}
+ 
++	Extras::Finish();
++
+ 	_windowStack.clear();
+ 	setLastActiveWindow(nullptr);
+ 	_windowInSettings = _lastActivePrimaryWindow = nullptr;
+@@ -453,6 +456,7 @@ void Application::run() {
+ 
+ 	DEBUG_LOG(("Application Info: window created..."));
+ 
++	Extras::Start();
+ 	startDomain();
+ 	startTray();
+ 
+diff --git a/Telegram/SourceFiles/data/data_histories.cpp b/Telegram/SourceFiles/data/data_histories.cpp
+index fd10460..93198c2 100644
+--- a/Telegram/SourceFiles/data/data_histories.cpp
++++ b/Telegram/SourceFiles/data/data_histories.cpp
+@@ -27,6 +27,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_saved_sublist.h"
+ #include "data/data_session.h"
+ #include "data/data_user.h"
++#include "extras/extras_session.h"
+ #include "history/view/history_view_element.h"
+ #include "history/history.h"
+ #include "history/history_item.h"
+@@ -856,6 +857,7 @@ void Histories::deleteAllMessages(
+ 		MsgId deleteTillId,
+ 		bool justClear,
+ 		bool revoke) {
++	session().extras().deleted().forgetPeer(history->peer->id);
+ 	sendRequest(history, RequestType::Delete, [=](Fn<void()> finish) {
+ 		const auto peer = history->peer;
+ 		const auto chat = peer->asChat();
+@@ -978,6 +980,8 @@ void Histories::deleteMessagesByDates(
+ }
+ 
+ void Histories::deleteMessages(const MessageIdsList &ids, bool revoke) {
++	_owner->session().extras().deleted().forget(ids);
++
+ 	auto remove = std::vector<not_null<HistoryItem*>>();
+ 	remove.reserve(ids.size());
+ 	base::flat_map<not_null<History*>, QVector<MTPint>> idsByPeer;
+diff --git a/Telegram/SourceFiles/data/data_session.cpp b/Telegram/SourceFiles/data/data_session.cpp
+index 50d7892..65ba798 100644
+--- a/Telegram/SourceFiles/data/data_session.cpp
++++ b/Telegram/SourceFiles/data/data_session.cpp
+@@ -64,6 +64,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_todo_list.h"
+ #include "data/data_user.h"
+ #include "data/data_web_page.h"
++#include "extras/extras_session.h"
+ #include "dialogs/dialogs_entry.h"
+ #include "dialogs/dialogs_row.h"
+ #include "export/view/export_view_panel_controller.h"
+@@ -3135,6 +3136,12 @@ void Session::updateEditedMessage(const MTPMessage &data) {
+ 		Reactions::CheckUnknownForUnread(this, data);
+ 		return;
+ 	}
++	if (data.type() == mtpc_message) {
++		_session->extras().deleted().capture(
++			existing->history(),
++			existing->id,
++			data);
++	}
+ 	if (existing->isLocalUpdateMedia() && data.type() == mtpc_message) {
+ 		updateExistingMessage(data.c_message());
+ 	}
+@@ -3420,6 +3427,9 @@ void Session::processMessagesDeleted(
+ 	for (const auto &messageId : data) {
+ 		const auto i = list ? list->find(messageId.v) : Messages::iterator();
+ 		if (list && i != list->end()) {
++			if (_session->extras().deleted().retain(i->second)) {
++				continue;
++			}
+ 			const auto history = i->second->history();
+ 			history->rememberDeletedMessage(messageId.v);
+ 			toDestroy.push_back(i->second);
+@@ -3447,6 +3457,9 @@ void Session::processNonChannelMessagesDeleted(const QVector<MTPint> &data) {
+ 	auto historiesToCheck = base::flat_set<not_null<History*>>();
+ 	for (const auto &messageId : data) {
+ 		if (const auto item = nonChannelMessage(messageId.v)) {
++			if (_session->extras().deleted().retain(item)) {
++				continue;
++			}
+ 			const auto history = item->history();
+ 			toDestroy.push_back(item);
+ 			historiesToCheck.emplace(history);
+diff --git a/Telegram/SourceFiles/extras/extras_dc.cpp b/Telegram/SourceFiles/extras/extras_dc.cpp
+new file mode 100644
+index 0000000..33ef73d
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_dc.cpp
+@@ -0,0 +1,65 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_dc.h"
++
++#include "data/data_changes.h"
++#include "data/data_peer.h"
++#include "extras/extras_settings.h"
++#include "extras/extras_text.h"
++#include "main/main_session.h"
++#include "ui/image/image_location.h"
++
++namespace Extras {
++namespace {
++
++[[nodiscard]] QString DcPlace(int dc) {
++	switch (dc) {
++	case 1: return u"Miami"_q;
++	case 2: return u"Amsterdam"_q;
++	case 3: return u"Miami"_q;
++	case 4: return u"Amsterdam"_q;
++	case 5: return u"Singapore"_q;
++	}
++	return QString();
++}
++
++} // namespace
++
++int PeerDc(not_null<PeerData*> peer) {
++	if (peer->isSelf()) {
++		return int(peer->session().mainDcId());
++	}
++	const auto location = peer->userpicLocation();
++	const auto storage = std::get_if<StorageFileLocation>(
++		&location.file().data);
++	return storage ? int(storage->dcId()) : 0;
++}
++
++QString DcDescription(int dc) {
++	if (dc <= 0) {
++		return QString();
++	}
++	const auto place = DcPlace(dc);
++	const auto base = Text::DcLabel() + ' ' + QString::number(dc);
++	return place.isEmpty() ? base : (base + u" \u00B7 "_q + place);
++}
++
++rpl::producer<TextWithEntities> DcValue(not_null<PeerData*> peer) {
++	return rpl::merge(
++		peer->session().changes().peerFlagsValue(
++			peer,
++			Data::PeerUpdate::Flag::Photo) | rpl::to_empty,
++		Changes() | rpl::to_empty
++	) | rpl::map([=] {
++		return TextWithEntities{
++			Current().showDc ? DcDescription(PeerDc(peer)) : QString(),
++		};
++	});
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_dc.h b/Telegram/SourceFiles/extras/extras_dc.h
+new file mode 100644
+index 0000000..c13d190
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_dc.h
+@@ -0,0 +1,26 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++class PeerData;
++
++namespace Extras {
++
++// The data center id of a peer. For yourself it is the main DC of the
++// connection. For other peers it is the DC that stores their profile photo,
++// which is the DC the peer lives in. Returns 0 if it is not known.
++[[nodiscard]] int PeerDc(not_null<PeerData*> peer);
++
++// "DC 2 · Amsterdam", or an empty string if the DC is not known.
++[[nodiscard]] QString DcDescription(int dc);
++
++// Reactive text for the profile row. Empty text hides the row.
++[[nodiscard]] rpl::producer<TextWithEntities> DcValue(
++	not_null<PeerData*> peer);
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_deleted.cpp b/Telegram/SourceFiles/extras/extras_deleted.cpp
+new file mode 100644
+index 0000000..2d0e66d
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_deleted.cpp
+@@ -0,0 +1,346 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_deleted.h"
++
++#include "base/flat_set.h"
++#include "base/unixtime.h"
++#include "core/application.h"
++#include "data/data_peer.h"
++#include "data/data_session.h"
++#include "extras/extras_merge.h"
++#include "extras/extras_session.h"
++#include "extras/extras_settings.h"
++#include "logs.h"
++#include "extras/plugins/extras_plugins.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "main/main_session.h"
++#include "mtproto/core_types.h"
++#include "storage/storage_account.h"
++#include "window/notifications_manager.h"
++
++namespace Extras {
++namespace {
++
++constexpr auto kPrefKey = std::string_view("extras_deleted_v1");
++constexpr auto kMagic = quint32(0x31445845); // "EXD1".
++constexpr auto kMaxRemembered = size_t(20000);
++constexpr auto kMaxStoredBytes = qint64(16 * 1024 * 1024);
++constexpr auto kSaveDelay = crl::time(1500);
++
++[[nodiscard]] QByteArray Encode(const MTPMessage &message) {
++	auto buffer = mtpBuffer();
++	message.write(buffer);
++	return QByteArray(
++		reinterpret_cast<const char*>(buffer.constData()),
++		buffer.size() * int(sizeof(mtpPrime)));
++}
++
++[[nodiscard]] std::vector<int64_t> SliceIds(
++		const QVector<MTPMessage> &slice) {
++	auto result = std::vector<int64_t>();
++	result.reserve(slice.size());
++	for (const auto &message : slice) {
++		result.push_back(IdFromMessage(message).bare);
++	}
++	return result;
++}
++
++[[nodiscard]] std::optional<MTPMessage> Decode(const QByteArray &bytes) {
++	if (bytes.isEmpty() || (bytes.size() % int(sizeof(mtpPrime)))) {
++		return std::nullopt;
++	}
++	auto from = reinterpret_cast<const mtpPrime*>(bytes.constData());
++	const auto till = from + (bytes.size() / int(sizeof(mtpPrime)));
++	auto result = MTPMessage();
++	if (!result.read(from, till)) {
++		return std::nullopt;
++	}
++	return result;
++}
++
++} // namespace
++
++DeletedMessages::DeletedMessages(not_null<Main::Session*> session)
++: _session(session)
++, _saveTimer([=] { save(); }) {
++}
++
++DeletedMessages::~DeletedMessages() {
++	if (_saveTimer.isActive()) {
++		save();
++	}
++}
++
++void DeletedMessages::capture(
++		not_null<History*> history,
++		MsgId id,
++		const MTPMessage &message) {
++	if (!Current().keepDeleted || message.type() != mtpc_message) {
++		return;
++	}
++	auto bytes = Encode(message);
++	if (bytes.isEmpty()) {
++		return;
++	}
++	const auto key = FullMsgId(history->peer->id, id);
++	const auto i = _recent.find(key);
++	if (i != end(_recent)) {
++		i->second = std::move(bytes);
++		return;
++	}
++	_recent.emplace(key, std::move(bytes));
++	_recentOrder.push_back(key);
++	while (_recentOrder.size() > kMaxRemembered) {
++		_recent.erase(_recentOrder.front());
++		_recentOrder.pop_front();
++	}
++}
++
++bool DeletedMessages::retain(not_null<HistoryItem*> item) {
++	if (!Current().keepDeleted
++		|| !item->isRegular()
++		|| item->isService()
++		|| item->ttlDestroyAt()) { // Auto-delete timers must keep working.
++		return false;
++	}
++	ensureLoaded();
++	const auto id = item->fullId();
++	auto &record = _deleted[id];
++	const auto first = !record.deletedAt;
++	if (first) {
++		record.deletedAt = base::unixtime::now();
++		const auto i = _recent.find(id);
++		if (i != end(_recent)) {
++			record.tl = i->second;
++		}
++		LOG(("Extras: kept deleted message %1:%2, stored for restart: %3.")
++			.arg(item->history()->peer->id.value)
++			.arg(id.msg.bare)
++			.arg(record.tl.isEmpty() ? u"no"_q : u"yes"_q));
++		// Written at once: a crash a second later must not lose it.
++		save();
++	}
++	Core::App().notifications().clearFromItem(item);
++	_session->data().requestItemViewRefresh(item);
++	if (first) {
++		Plugins::Host::Instance().notifyDeletedMessage(item);
++	}
++	return true;
++}
++
++bool DeletedMessages::isDeleted(FullMsgId id) const {
++	return !_deleted.empty() && _deleted.contains(id);
++}
++
++void DeletedMessages::forget(const MessageIdsList &ids) {
++	ensureLoaded();
++	auto changed = false;
++	for (const auto &id : ids) {
++		changed = (_deleted.erase(id) > 0) || changed;
++		_recent.erase(id);
++	}
++	if (changed) {
++		scheduleSave();
++	}
++}
++
++void DeletedMessages::forgetPeer(PeerId peerId) {
++	ensureLoaded();
++	auto changed = false;
++	for (auto i = _deleted.begin(); i != _deleted.end();) {
++		if (i->first.peer == peerId) {
++			i = _deleted.erase(i);
++			changed = true;
++		} else {
++			++i;
++		}
++	}
++	for (auto i = _recent.begin(); i != _recent.end();) {
++		if (i->first.peer == peerId) {
++			i = _recent.erase(i);
++		} else {
++			++i;
++		}
++	}
++	if (changed) {
++		scheduleSave();
++	}
++}
++
++QVector<MTPMessage> DeletedMessages::extendOlder(
++		not_null<History*> history,
++		const QVector<MTPMessage> &slice) {
++	if (!Current().keepDeleted) {
++		return slice;
++	}
++	const auto range = OlderSliceRange(
++		history->minMsgId().bare,
++		SliceIds(slice),
++		ServerMaxMsgId.bare);
++	return extend(history, slice, range);
++}
++
++QVector<MTPMessage> DeletedMessages::extendNewer(
++		not_null<History*> history,
++		const QVector<MTPMessage> &slice) {
++	if (!Current().keepDeleted) {
++		return slice;
++	}
++	const auto range = NewerSliceRange(
++		history->maxMsgId().bare,
++		SliceIds(slice),
++		ServerMaxMsgId.bare);
++	return extend(history, slice, range);
++}
++
++QVector<MTPMessage> DeletedMessages::extend(
++		not_null<History*> history,
++		const QVector<MTPMessage> &slice,
++		IdRange range) {
++	ensureLoaded();
++	if (_deleted.empty() || range.empty()) {
++		return slice;
++	}
++	const auto peerId = history->peer->id;
++	auto present = base::flat_set<MsgId>();
++	for (const auto &message : slice) {
++		present.emplace(IdFromMessage(message));
++	}
++	auto injected = std::vector<std::pair<int64_t, MTPMessage>>();
++	const auto high = MsgId(range.high);
++	for (auto i = _deleted.lower_bound(FullMsgId(peerId, MsgId(range.low)))
++		; i != end(_deleted)
++		; ++i) {
++		const auto &id = i->first;
++		if (id.peer != peerId || !(id.msg < high)) {
++			break;
++		} else if (i->second.tl.isEmpty()
++			|| present.contains(id.msg)
++			|| _session->data().message(id)) {
++			continue;
++		} else if (auto message = Decode(i->second.tl)) {
++			injected.emplace_back(id.msg.bare, std::move(*message));
++		} else {
++			LOG(("Extras: could not decode stored message %1:%2.")
++				.arg(id.peer.value)
++				.arg(id.msg.bare));
++		}
++	}
++	if (injected.empty()) {
++		return slice;
++	}
++	LOG(("Extras: showing %1 stored deleted message(s) in chat %2.")
++		.arg(injected.size())
++		.arg(peerId.value));
++	return MergeDescending(slice, std::move(injected), [](
++			const MTPMessage &message) {
++		return IdFromMessage(message).bare;
++	});
++}
++
++void DeletedMessages::ensureLoaded() {
++	if (_loaded) {
++		return;
++	}
++	_loaded = true;
++	const auto bytes = _session->local().readPref<QByteArray>(kPrefKey);
++	if (bytes.isEmpty()) {
++		LOG(("Extras: no stored deleted messages."));
++		return;
++	}
++	auto stream = QDataStream(bytes);
++	stream.setVersion(QDataStream::Qt_5_1);
++	auto magic = quint32();
++	auto count = quint32();
++	stream >> magic >> count;
++	if (stream.status() != QDataStream::Ok || magic != kMagic) {
++		return;
++	}
++	for (auto i = quint32(0); i != count; ++i) {
++		auto peer = quint64();
++		auto msg = qint64();
++		auto record = Record();
++		stream >> peer >> msg >> record.deletedAt >> record.tl;
++		if (stream.status() != QDataStream::Ok) {
++			break;
++		}
++		_deleted.emplace(
++			FullMsgId(PeerId(PeerIdHelper(peer)), MsgId(msg)),
++			std::move(record));
++	}
++	LOG(("Extras: loaded %1 stored deleted message(s) (stream status %2).")
++		.arg(_deleted.size())
++		.arg(int(stream.status())));
++}
++
++void DeletedMessages::scheduleSave() {
++	if (!_saveTimer.isActive()) {
++		_saveTimer.callOnce(kSaveDelay);
++	}
++}
++
++void DeletedMessages::save() {
++	_saveTimer.cancel();
++	if (!_loaded) {
++		return;
++	}
++	auto total = qint64(0);
++	for (const auto &[id, record] : _deleted) {
++		total += record.tl.size();
++	}
++	while (total > kMaxStoredBytes && !_deleted.empty()) {
++		// Drop the record that was deleted the longest time ago.
++		auto oldest = _deleted.begin();
++		for (auto i = _deleted.begin(); i != _deleted.end(); ++i) {
++			if (i->second.deletedAt < oldest->second.deletedAt) {
++				oldest = i;
++			}
++		}
++		total -= oldest->second.tl.size();
++		_deleted.erase(oldest);
++	}
++
++	auto count = quint32(0);
++	for (const auto &[id, record] : _deleted) {
++		if (!record.tl.isEmpty()) {
++			++count;
++		}
++	}
++	if (!count) {
++		_session->local().clearPref(kPrefKey);
++		_session->local().flushPrefs();
++		return;
++	}
++	auto bytes = QByteArray();
++	auto stream = QDataStream(&bytes, QIODevice::WriteOnly);
++	stream.setVersion(QDataStream::Qt_5_1);
++	stream << kMagic << count;
++	for (const auto &[id, record] : _deleted) {
++		if (record.tl.isEmpty()) {
++			continue;
++		}
++		stream
++			<< quint64(id.peer.value)
++			<< qint64(id.msg.bare)
++			<< qint32(record.deletedAt)
++			<< record.tl;
++	}
++	_session->local().writePref<QByteArray>(kPrefKey, bytes);
++	_session->local().flushPrefs();
++	LOG(("Extras: saved %1 deleted message(s), %2 bytes.")
++		.arg(count)
++		.arg(bytes.size()));
++}
++
++bool IsDeleted(not_null<const HistoryItem*> item) {
++	return item->history()->session().extras().deleted().isDeleted(
++		item->fullId());
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_deleted.h b/Telegram/SourceFiles/extras/extras_deleted.h
+new file mode 100644
+index 0000000..4059cf8
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_deleted.h
+@@ -0,0 +1,87 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++#include "base/timer.h"
++#include "data/data_types.h"
++#include "extras/extras_merge.h"
++
++#include <deque>
++#include <map>
++
++class History;
++class HistoryItem;
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace Extras {
++
++// Keeps messages that were removed on the server side. The raw TL of every
++// recently seen message is remembered in memory; when the server reports a
++// deletion the message stays in the history, gets a "deleted" mark and its TL
++// is written to the encrypted per-account storage, so that the message can be
++// shown again after a restart.
++class DeletedMessages final {
++public:
++	explicit DeletedMessages(not_null<Main::Session*> session);
++	~DeletedMessages();
++
++	// Called for every regular message that is created from server data.
++	void capture(
++		not_null<History*> history,
++		MsgId id,
++		const MTPMessage &message);
++
++	// Called when the server says the message is gone. Returns true if the
++	// item must stay in the history (the caller must not destroy it).
++	[[nodiscard]] bool retain(not_null<HistoryItem*> item);
++
++	[[nodiscard]] bool isDeleted(FullMsgId id) const;
++
++	// The person removed these messages by hand: forget them for good.
++	void forget(const MessageIdsList &ids);
++	// The whole chat was cleared or deleted by the person.
++	void forgetPeer(PeerId peerId);
++
++	// Adds the stored deleted messages that belong to the id range covered by
++	// a slice received from the server. Slices are ordered newest first.
++	[[nodiscard]] QVector<MTPMessage> extendOlder(
++		not_null<History*> history,
++		const QVector<MTPMessage> &slice);
++	[[nodiscard]] QVector<MTPMessage> extendNewer(
++		not_null<History*> history,
++		const QVector<MTPMessage> &slice);
++
++private:
++	struct Record {
++		TimeId deletedAt = 0;
++		QByteArray tl; // Empty if the message was not captured.
++	};
++
++	void ensureLoaded();
++	void scheduleSave();
++	void save();
++	[[nodiscard]] QVector<MTPMessage> extend(
++		not_null<History*> history,
++		const QVector<MTPMessage> &slice,
++		IdRange range);
++
++	const not_null<Main::Session*> _session;
++	std::map<FullMsgId, QByteArray> _recent;
++	std::deque<FullMsgId> _recentOrder;
++	std::map<FullMsgId, Record> _deleted;
++	base::Timer _saveTimer;
++	bool _loaded = false;
++
++};
++
++[[nodiscard]] bool IsDeleted(not_null<const HistoryItem*> item);
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_menu.cpp b/Telegram/SourceFiles/extras/extras_menu.cpp
+new file mode 100644
+index 0000000..d30ff3c
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_menu.cpp
+@@ -0,0 +1,38 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_menu.h"
++
++#include "data/data_session.h"
++#include "extras/extras_session.h"
++#include "extras/extras_text.h"
++#include "extras/plugins/extras_plugins.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "main/main_session.h"
++#include "ui/widgets/popup_menu.h"
++
++#include "styles/style_menu_icons.h"
++
++namespace Extras {
++
++void FillMessageMenu(
++		not_null<Ui::PopupMenu*> menu,
++		not_null<HistoryItem*> item) {
++	if (TtlSaver::Applies(item)) {
++		const auto id = item->fullId();
++		const auto session = &item->history()->session();
++		menu->addAction(Text::SaveSelfDestructingAction(), [=] {
++			if (const auto item = session->data().message(id)) {
++				session->extras().selfDestructing().save(item, true);
++			}
++		}, &st::menuIconDownload);
++	}
++	Plugins::Host::Instance().fillMessageMenu(menu, item);
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_menu.h b/Telegram/SourceFiles/extras/extras_menu.h
+new file mode 100644
+index 0000000..c4ed842
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_menu.h
+@@ -0,0 +1,24 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++class HistoryItem;
++
++namespace Ui {
++class PopupMenu;
++} // namespace Ui
++
++namespace Extras {
++
++// Adds the extras entries (saving of self-destructing media and the actions
++// contributed by plugins) to the context menu of a message.
++void FillMessageMenu(
++	not_null<Ui::PopupMenu*> menu,
++	not_null<HistoryItem*> item);
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_merge.h b/Telegram/SourceFiles/extras/extras_merge.h
+new file mode 100644
+index 0000000..b9a1a63
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_merge.h
+@@ -0,0 +1,94 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++// Pure helpers (no Qt, no client types) for putting the stored deleted
++// messages into the slices that come from the server. Kept separate so that
++// they can be tested on their own.
++
++#include <algorithm>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace Extras {
++
++struct IdRange {
++	int64_t low = 0;
++	int64_t high = 0; // Exclusive.
++
++	[[nodiscard]] bool empty() const {
++		return low >= high;
++	}
++};
++
++// The ids that a slice of OLDER messages is responsible for: from the lowest
++// id in the slice up to the oldest id that is already loaded. An empty slice
++// means that the top of the history was reached, so everything older than
++// the oldest loaded message belongs to the slice.
++[[nodiscard]] inline IdRange OlderSliceRange(
++		int64_t oldestKnown,
++		const std::vector<int64_t> &sliceIds,
++		int64_t serverMax) {
++	const auto high = oldestKnown ? oldestKnown : serverMax;
++	auto low = int64_t(0);
++	if (!sliceIds.empty()) {
++		low = std::min(
++			high,
++			*std::min_element(sliceIds.begin(), sliceIds.end()));
++	}
++	return { low, high };
++}
++
++// The ids that a slice of NEWER messages is responsible for: everything
++// above the newest id that is already loaded, up to the highest id in the
++// slice. An empty slice means that the bottom was reached. Without any
++// loaded message and without slice contents there is nothing to anchor to.
++[[nodiscard]] inline IdRange NewerSliceRange(
++		int64_t newestKnown,
++		const std::vector<int64_t> &sliceIds,
++		int64_t serverMax) {
++	if (sliceIds.empty()) {
++		return newestKnown ? IdRange{ newestKnown + 1, serverMax } : IdRange();
++	}
++	const auto [min, max] = std::minmax_element(
++		sliceIds.begin(),
++		sliceIds.end());
++	return { newestKnown ? (newestKnown + 1) : *min, *max + 1 };
++}
++
++// Both the slice and the result are ordered newest first.
++template <typename Container, typename Injected, typename IdOf>
++[[nodiscard]] Container MergeDescending(
++		const Container &slice,
++		std::vector<std::pair<int64_t, Injected>> injected,
++		IdOf &&idOf) {
++	std::sort(injected.begin(), injected.end(), [](
++			const auto &a,
++			const auto &b) {
++		return a.first > b.first;
++	});
++	auto result = Container();
++	result.reserve(slice.size()
++		+ static_cast<decltype(slice.size())>(injected.size()));
++	auto next = injected.begin();
++	for (const auto &message : slice) {
++		const auto id = int64_t(idOf(message));
++		while (next != injected.end() && next->first > id) {
++			result.push_back(std::move(next->second));
++			++next;
++		}
++		result.push_back(message);
++	}
++	for (; next != injected.end(); ++next) {
++		result.push_back(std::move(next->second));
++	}
++	return result;
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_session.cpp b/Telegram/SourceFiles/extras/extras_session.cpp
+new file mode 100644
+index 0000000..712220b
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_session.cpp
+@@ -0,0 +1,41 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_session.h"
++
++#include "data/data_session.h"
++#include "extras/extras_settings.h"
++#include "history/history.h"
++#include "extras/plugins/extras_plugins.h"
++#include "history/history_item.h"
++#include "main/main_session.h"
++
++namespace Extras {
++
++SessionExtras::SessionExtras(not_null<Main::Session*> session)
++: _deleted(session)
++, _selfDestructing(session) {
++	session->data().newItemAdded(
++	) | rpl::on_next([=](not_null<HistoryItem*> item) {
++		_selfDestructing.itemAdded(item);
++		Plugins::Host::Instance().notifyNewMessage(item);
++	}, _lifetime);
++}
++
++bool KeepOneTimeMedia(not_null<HistoryItem*> item, bool hasTtl) {
++	if (!hasTtl || item->out() || !Current().keepOneTime) {
++		return false;
++	}
++	item->history()->session().extras().markOneTime(item->fullId());
++	return true;
++}
++
++bool IsOneTimeMedia(not_null<HistoryItem*> item) {
++	return item->history()->session().extras().isOneTime(item->fullId());
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_session.h b/Telegram/SourceFiles/extras/extras_session.h
+new file mode 100644
+index 0000000..46f2bde
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_session.h
+@@ -0,0 +1,59 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++#include "base/flat_set.h"
++#include "extras/extras_deleted.h"
++#include "extras/extras_ttl.h"
++
++class HistoryItem;
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace Extras {
++
++// Per-account part of the extras: one instance is owned by Main::Session.
++class SessionExtras final {
++public:
++	explicit SessionExtras(not_null<Main::Session*> session);
++
++	[[nodiscard]] DeletedMessages &deleted() {
++		return _deleted;
++	}
++	[[nodiscard]] TtlSaver &selfDestructing() {
++		return _selfDestructing;
++	}
++
++	// Messages whose view timer was ignored (see Options::keepOneTime).
++	void markOneTime(FullMsgId id) {
++		_oneTime.emplace(id);
++	}
++	[[nodiscard]] bool isOneTime(FullMsgId id) const {
++		return _oneTime.contains(id);
++	}
++
++private:
++	base::flat_set<FullMsgId> _oneTime;
++	DeletedMessages _deleted;
++	TtlSaver _selfDestructing;
++	rpl::lifetime _lifetime;
++
++};
++
++// Called while a message media is created from server data. Returns true if
++// the view timer of this media must be ignored, and remembers that.
++[[nodiscard]] bool KeepOneTimeMedia(
++	not_null<HistoryItem*> item,
++	bool hasTtl);
++
++// Was the view timer of this message ignored.
++[[nodiscard]] bool IsOneTimeMedia(not_null<HistoryItem*> item);
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_settings.cpp b/Telegram/SourceFiles/extras/extras_settings.cpp
+new file mode 100644
+index 0000000..8a7769c
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_settings.cpp
+@@ -0,0 +1,93 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_settings.h"
++
++#include "core/application.h"
++#include "core/core_settings.h"
++#include "extras/plugins/extras_plugins.h"
++
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++
++namespace Extras {
++namespace {
++
++constexpr auto kPrefKey = std::string_view("extras_options_v1");
++
++[[nodiscard]] Options &Storage() {
++	static auto result = Options();
++	return result;
++}
++
++[[nodiscard]] rpl::event_stream<> &ChangesStream() {
++	static auto result = rpl::event_stream<>();
++	return result;
++}
++
++void Save() {
++	const auto &options = Storage();
++	auto object = QJsonObject();
++	object.insert(u"keepDeleted"_q, options.keepDeleted);
++	object.insert(u"keepOneTime"_q, options.keepOneTime);
++	object.insert(u"saveSelfDestructing"_q, options.saveSelfDestructing);
++	object.insert(u"showDc"_q, options.showDc);
++	object.insert(u"folder"_q, options.selfDestructingFolder);
++	Core::App().settings().writePref<QByteArray>(
++		kPrefKey,
++		QJsonDocument(object).toJson(QJsonDocument::Compact));
++	Core::App().saveSettingsDelayed();
++}
++
++void Load() {
++	const auto bytes = Core::App().settings().readPref<QByteArray>(kPrefKey);
++	if (bytes.isEmpty()) {
++		return;
++	}
++	auto error = QJsonParseError();
++	const auto document = QJsonDocument::fromJson(bytes, &error);
++	if (error.error != QJsonParseError::NoError || !document.isObject()) {
++		return;
++	}
++	const auto object = document.object();
++	auto &options = Storage();
++	options.keepDeleted = object.value(u"keepDeleted"_q).toBool(
++		options.keepDeleted);
++	options.keepOneTime = object.value(u"keepOneTime"_q).toBool(
++		options.keepOneTime);
++	options.saveSelfDestructing = object.value(u"saveSelfDestructing"_q).toBool(
++		options.saveSelfDestructing);
++	options.showDc = object.value(u"showDc"_q).toBool(options.showDc);
++	options.selfDestructingFolder = object.value(u"folder"_q).toString();
++}
++
++} // namespace
++
++const Options &Current() {
++	return Storage();
++}
++
++void Change(Fn<void(Options&)> change) {
++	change(Storage());
++	Save();
++	ChangesStream().fire({});
++}
++
++rpl::producer<> Changes() {
++	return ChangesStream().events();
++}
++
++void Start() {
++	Load();
++	Plugins::Host::Instance().start();
++}
++
++void Finish() {
++	Plugins::Host::Instance().finish();
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_settings.h b/Telegram/SourceFiles/extras/extras_settings.h
+new file mode 100644
+index 0000000..b0b59cf
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_settings.h
+@@ -0,0 +1,34 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++namespace Extras {
++
++struct Options {
++	bool keepDeleted = true;
++	// Incoming view-once photos, videos and voice messages are treated as
++	// ordinary media: they are not covered, never marked as read (so the
++	// server does not burn them) and stay in the chat.
++	bool keepOneTime = true;
++	// Off by default: saving a copy of media that was sent as view-once
++	// should be a conscious choice of the person using this client.
++	bool saveSelfDestructing = false;
++	bool showDc = true;
++	QString selfDestructingFolder;
++};
++
++[[nodiscard]] const Options &Current();
++void Change(Fn<void(Options&)> change);
++[[nodiscard]] rpl::producer<> Changes();
++
++// Loads the saved options and starts the plugin host. Call once, after the
++// application settings are read and the primary window exists.
++void Start();
++void Finish();
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_settings_box.cpp b/Telegram/SourceFiles/extras/extras_settings_box.cpp
+new file mode 100644
+index 0000000..884517a
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_settings_box.cpp
+@@ -0,0 +1,191 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_settings_box.h"
++
++#include "core/file_utilities.h"
++#include "extras/extras_settings.h"
++#include "extras/extras_text.h"
++#include "extras/plugins/extras_plugins.h"
++#include "ui/boxes/confirm_box.h"
++#include "ui/layers/generic_box.h"
++#include "ui/ui_utility.h"
++#include "ui/vertical_list.h"
++#include "ui/widgets/buttons.h"
++#include "ui/wrap/vertical_layout.h"
++#include "window/window_session_controller.h"
++
++#include "styles/style_layers.h"
++#include "styles/style_settings.h"
++
++namespace Extras {
++namespace {
++
++void AddToggle(
++		not_null<Ui::VerticalLayout*> container,
++		const QString &text,
++		bool checked,
++		Fn<void(bool)> changed) {
++	const auto button = container->add(object_ptr<Ui::SettingsButton>(
++		container,
++		rpl::single(text),
++		st::settingsButtonNoIcon));
++	button->toggleOn(rpl::single(checked))->toggledChanges(
++	) | rpl::on_next(std::move(changed), button->lifetime());
++}
++
++void AddPluginRow(
++		not_null<Ui::VerticalLayout*> list,
++		not_null<Window::SessionController*> controller,
++		const Plugins::PluginInfo &info) {
++	auto title = info.name;
++	if (!info.version.isEmpty()) {
++		title += u" "_q + info.version;
++	}
++	if (!info.author.isEmpty()) {
++		title += u" \u00B7 "_q + info.author;
++	}
++	const auto id = info.id;
++	AddToggle(list, title, info.enabled, [=](bool enabled) {
++		Plugins::Host::Instance().setEnabled(id, enabled);
++	});
++
++	auto details = info.description;
++	if (!info.error.isEmpty()) {
++		details += (details.isEmpty() ? QString() : u"\n"_q)
++			+ Text::PluginsFailedToStart(info.error);
++	}
++	if (!details.isEmpty()) {
++		Ui::AddDividerText(list, rpl::single(details));
++	}
++
++	const auto name = info.name;
++	const auto remove = list->add(object_ptr<Ui::SettingsButton>(
++		list,
++		rpl::single(Text::PluginsRemove()),
++		st::settingsButtonNoIcon));
++	remove->setClickedCallback([=] {
++		controller->show(Ui::MakeConfirmBox({
++			.text = Text::PluginsRemoveConfirm(name),
++			.confirmed = [=](Fn<void()> close) {
++				Plugins::Host::Instance().remove(id);
++				close();
++			},
++			.confirmText = Text::PluginsRemove(),
++		}));
++	});
++	Ui::AddDivider(list);
++}
++
++void ImportPlugin(
++		not_null<Window::SessionController*> controller,
++		not_null<Ui::GenericBox*> box) {
++	const auto choose = [=] {
++		const auto filter = u"Plugins (*%1);;%2"_q.arg(
++			Plugins::LibrarySuffix(),
++			FileDialog::AllFilesFilter());
++		FileDialog::GetOpenPath(
++			QPointer<QWidget>(box.get()),
++			Text::PluginsImportCaption(),
++			filter,
++			[=](FileDialog::OpenResult &&result) {
++				if (result.paths.isEmpty()) {
++					return;
++				}
++				const auto error = Plugins::Host::Instance().import(
++					result.paths.front());
++				if (!error.isEmpty()) {
++					controller->show(Ui::MakeInformBox(
++						Text::PluginsImportFailed(error)));
++				}
++			});
++	};
++	controller->show(Ui::MakeConfirmBox({
++		.text = Text::PluginsWarning(),
++		.confirmed = [=](Fn<void()> close) {
++			close();
++			choose();
++		},
++		.confirmText = Text::PluginsInstall(),
++	}));
++}
++
++} // namespace
++
++void SettingsBox(
++		not_null<Ui::GenericBox*> box,
++		not_null<Window::SessionController*> controller) {
++	box->setStyle(st::layerBox);
++	box->setTitle(rpl::single(Text::SettingsTitle()));
++	box->setWidth(st::boxWideWidth);
++
++	const auto container = box->verticalLayout();
++
++	Ui::AddSubsectionTitle(container, rpl::single(Text::SectionMessages()));
++	AddToggle(
++		container,
++		Text::KeepDeleted(),
++		Current().keepDeleted,
++		[](bool value) {
++			Change([=](Options &options) { options.keepDeleted = value; });
++		});
++	AddToggle(
++		container,
++		Text::KeepOneTime(),
++		Current().keepOneTime,
++		[](bool value) {
++			Change([=](Options &options) { options.keepOneTime = value; });
++		});
++	AddToggle(
++		container,
++		Text::SaveSelfDestructing(),
++		Current().saveSelfDestructing,
++		[](bool value) {
++			Change([=](Options &options) {
++				options.saveSelfDestructing = value;
++			});
++		});
++	AddToggle(
++		container,
++		Text::ShowDc(),
++		Current().showDc,
++		[](bool value) {
++			Change([=](Options &options) { options.showDc = value; });
++		});
++	Ui::AddDividerText(
++		container,
++		rpl::single(Text::KeepDeletedAbout()
++			+ u"\n\n"_q + Text::KeepOneTimeAbout()
++			+ u"\n\n"_q + Text::SaveSelfDestructingAbout()
++			+ u"\n\n"_q + Text::ShowDcAbout()));
++
++	Ui::AddSubsectionTitle(container, rpl::single(Text::SectionPlugins()));
++	const auto list = container->add(object_ptr<Ui::VerticalLayout>(container));
++	const auto rebuild = [=] {
++		list->clear();
++		const auto plugins = Plugins::Host::Instance().list();
++		if (plugins.empty()) {
++			Ui::AddDividerText(list, rpl::single(Text::PluginsEmpty()));
++		}
++		for (const auto &info : plugins) {
++			AddPluginRow(list, controller, info);
++		}
++	};
++	rebuild();
++	// The rebuild destroys the buttons, one of which may be the source of
++	// the change, so it must not happen inside the notification.
++	Plugins::Host::Instance().changes() | rpl::on_next([=] {
++		Ui::PostponeCall(box.get(), rebuild);
++	}, box->lifetime());
++
++	box->addLeftButton(rpl::single(Text::PluginsImport()), [=] {
++		ImportPlugin(controller, box);
++	});
++	box->addButton(rpl::single(Text::Close()), [=] { box->closeBox(); });
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_settings_box.h b/Telegram/SourceFiles/extras/extras_settings_box.h
+new file mode 100644
+index 0000000..43d9cdc
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_settings_box.h
+@@ -0,0 +1,24 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++namespace Ui {
++class GenericBox;
++} // namespace Ui
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace Extras {
++
++void SettingsBox(
++	not_null<Ui::GenericBox*> box,
++	not_null<Window::SessionController*> controller);
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_text.cpp b/Telegram/SourceFiles/extras/extras_text.cpp
+new file mode 100644
+index 0000000..85b1968
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_text.cpp
+@@ -0,0 +1,163 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_text.h"
++
++#include "lang/lang_keys.h"
++
++namespace Extras::Text {
++namespace {
++
++[[nodiscard]] QString Pick(const char *en, const char *ru) {
++	return QString::fromUtf8(Lang::Id().startsWith(u"ru"_q) ? ru : en);
++}
++
++} // namespace
++
++QString Deleted() {
++	return Pick("deleted", "удалено");
++}
++
++QString SettingsTitle() {
++	return Pick("Extras", "Расширения");
++}
++
++QString SectionMessages() {
++	return Pick("Messages and media", "Сообщения и медиа");
++}
++
++QString KeepDeleted() {
++	return Pick("Keep deleted messages", "Сохранять удалённые сообщения");
++}
++
++QString KeepDeletedAbout() {
++	return Pick(
++		"Messages that other people delete stay in the chat with a "
++		"\"deleted\" mark, as long as this app has seen them. Messages "
++		"you delete yourself are removed as usual.",
++		"Сообщения, которые удалили другие люди, остаются в чате с пометкой "
++		"«удалено», если приложение успело их получить. Сообщения, которые "
++		"вы удаляете сами, удаляются как обычно.");
++}
++
++QString KeepOneTime() {
++	return Pick(
++		"Treat one-time media as regular",
++		"Одноразовые медиа как обычные");
++}
++
++QString KeepOneTimeAbout() {
++	return Pick(
++		"Incoming photos, videos and voice messages with a view timer "
++		"are shown like regular ones and are never marked as viewed by "
++		"this app, so they stay in the chat. If you open one on another "
++		"device, the server removes it there too.",
++		"Входящие фото, видео и голосовые с таймером показываются как "
++		"обычные, и это приложение никогда не отмечает их просмотренными, "
++		"поэтому они остаются в чате. Если открыть такое медиа на другом "
++		"устройстве, сервер удалит его и здесь.");
++}
++
++QString SaveSelfDestructing() {
++	return Pick(
++		"Save self-destructing media",
++		"Сохранять одноразовые медиа");
++}
++
++QString SaveSelfDestructingAbout() {
++	return Pick(
++		"Photos, videos and voice messages with a view timer are saved "
++		"to a folder on this device when they arrive. You can also save "
++		"a single item from its context menu.",
++		"Фото, видео и голосовые с таймером просмотра сохраняются в папку "
++		"на этом устройстве сразу при получении. Отдельный элемент также "
++		"можно сохранить из контекстного меню.");
++}
++
++QString ShowDc() {
++	return Pick("Show data center (DC)", "Показывать дата-центр (DC)");
++}
++
++QString ShowDcAbout() {
++	return Pick(
++		"Adds a DC row to profiles. For other people the value is taken "
++		"from their profile photo, so it is shown only if a photo is set.",
++		"Добавляет строку DC в профили. Для других людей значение берётся "
++		"из фото профиля, поэтому оно видно, только если фото установлено.");
++}
++
++QString SectionPlugins() {
++	return Pick("Plugins", "Плагины");
++}
++
++QString PluginsEmpty() {
++	return Pick("No plugins installed.", "Плагины не установлены.");
++}
++
++QString PluginsImport() {
++	return Pick("Import plugin…", "Импортировать плагин…");
++}
++
++QString PluginsImportCaption() {
++	return Pick("Choose a plugin", "Выберите плагин");
++}
++
++QString PluginsWarning() {
++	return Pick(
++		"A plugin is native code. It runs inside this app with full "
++		"access to your account, messages and files. Install plugins "
++		"only from authors you trust.",
++		"Плагин — это нативный код. Он работает внутри приложения с полным "
++		"доступом к вашему аккаунту, сообщениям и файлам. Устанавливайте "
++		"плагины только от авторов, которым доверяете.");
++}
++
++QString PluginsInstall() {
++	return Pick("Install", "Установить");
++}
++
++QString PluginsRemove() {
++	return Pick("Remove", "Удалить");
++}
++
++QString PluginsRemoveConfirm(const QString &name) {
++	return Pick("Remove plugin \"%1\"?", "Удалить плагин «%1»?").arg(name);
++}
++
++QString PluginsImportFailed(const QString &reason) {
++	return Pick(
++		"Could not import the plugin: %1",
++		"Не удалось импортировать плагин: %1").arg(reason);
++}
++
++QString PluginsFailedToStart(const QString &reason) {
++	return Pick("Failed to start: %1", "Не удалось запустить: %1").arg(reason);
++}
++
++QString SaveSelfDestructingAction() {
++	return Pick(
++		"Save self-destructing media",
++		"Сохранить одноразовое медиа");
++}
++
++QString SavedTo(const QString &path) {
++	return Pick("Saved to %1", "Сохранено: %1").arg(path);
++}
++
++QString SaveFailed() {
++	return Pick("Could not save the media.", "Не удалось сохранить медиа.");
++}
++
++QString Close() {
++	return Pick("Close", "Закрыть");
++}
++
++QString DcLabel() {
++	return u"DC"_q;
++}
++
++} // namespace Extras::Text
+diff --git a/Telegram/SourceFiles/extras/extras_text.h b/Telegram/SourceFiles/extras/extras_text.h
+new file mode 100644
+index 0000000..48e51f0
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_text.h
+@@ -0,0 +1,40 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++namespace Extras::Text {
++
++// English and Russian, chosen by the current interface language.
++[[nodiscard]] QString Deleted();
++[[nodiscard]] QString SettingsTitle();
++[[nodiscard]] QString SectionMessages();
++[[nodiscard]] QString KeepDeleted();
++[[nodiscard]] QString KeepOneTime();
++[[nodiscard]] QString KeepOneTimeAbout();
++[[nodiscard]] QString SaveSelfDestructing();
++[[nodiscard]] QString SaveSelfDestructingAbout();
++[[nodiscard]] QString ShowDc();
++[[nodiscard]] QString ShowDcAbout();
++[[nodiscard]] QString KeepDeletedAbout();
++[[nodiscard]] QString SectionPlugins();
++[[nodiscard]] QString PluginsEmpty();
++[[nodiscard]] QString PluginsImport();
++[[nodiscard]] QString PluginsImportCaption();
++[[nodiscard]] QString PluginsWarning();
++[[nodiscard]] QString PluginsInstall();
++[[nodiscard]] QString PluginsRemove();
++[[nodiscard]] QString PluginsRemoveConfirm(const QString &name);
++[[nodiscard]] QString PluginsImportFailed(const QString &reason);
++[[nodiscard]] QString PluginsFailedToStart(const QString &reason);
++[[nodiscard]] QString SaveSelfDestructingAction();
++[[nodiscard]] QString SavedTo(const QString &path);
++[[nodiscard]] QString SaveFailed();
++[[nodiscard]] QString Close();
++[[nodiscard]] QString DcLabel();
++
++} // namespace Extras::Text
+diff --git a/Telegram/SourceFiles/extras/extras_ttl.cpp b/Telegram/SourceFiles/extras/extras_ttl.cpp
+new file mode 100644
+index 0000000..6367273
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_ttl.cpp
+@@ -0,0 +1,192 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/extras_ttl.h"
++
++#include "core/application.h"
++#include "core/file_utilities.h"
++#include "data/data_document.h"
++#include "data/data_file_origin.h"
++#include "data/data_media_types.h"
++#include "data/data_peer.h"
++#include "data/data_photo.h"
++#include "data/data_photo_media.h"
++#include "extras/extras_session.h"
++#include "extras/extras_settings.h"
++#include "extras/extras_text.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "main/main_session.h"
++#include "window/window_controller.h"
++
++#include <QtCore/QDateTime>
++#include <QtCore/QDir>
++#include <QtCore/QFileInfo>
++
++namespace Extras {
++namespace {
++
++constexpr auto kTaskTimeout = 5 * 60 * crl::time(1000);
++constexpr auto kCheckEach = crl::time(2000);
++
++[[nodiscard]] QString SafeName(QString name) {
++	name = name.simplified();
++	for (auto &ch : name) {
++		if (!ch.isLetterOrNumber() && ch != '-' && ch != '_' && ch != '.') {
++			ch = '_';
++		}
++	}
++	return name.left(40);
++}
++
++[[nodiscard]] QString ExtensionFor(not_null<DocumentData*> document) {
++	const auto suffix = QFileInfo(document->filename()).suffix();
++	if (!suffix.isEmpty() && suffix.size() <= 8) {
++		return suffix;
++	} else if (document->isVoiceMessage()) {
++		return u"ogg"_q;
++	} else if (document->isVideoMessage() || document->isVideoFile()) {
++		return u"mp4"_q;
++	}
++	return u"bin"_q;
++}
++
++void ShowToast(const QString &text) {
++	if (const auto window = Core::App().activeWindow()) {
++		window->showToast(text);
++	}
++}
++
++} // namespace
++
++TtlSaver::TtlSaver(not_null<Main::Session*> session)
++: _session(session)
++, _timeout([=] { process(); }) {
++	_session->downloaderTaskFinished() | rpl::on_next([=] {
++		if (!_tasks.empty()) {
++			process();
++		}
++	}, _lifetime);
++}
++
++TtlSaver::~TtlSaver() = default;
++
++bool TtlSaver::Applies(not_null<HistoryItem*> item) {
++	if (item->out() || !item->isRegular()) {
++		return false;
++	}
++	const auto media = item->media();
++	return media
++		&& (media->ttlSeconds() || IsOneTimeMedia(item))
++		&& (media->photo() || media->document());
++}
++
++void TtlSaver::itemAdded(not_null<HistoryItem*> item) {
++	if (Current().saveSelfDestructing && Applies(item)) {
++		save(item, false);
++	}
++}
++
++QString TtlSaver::targetPath(
++		not_null<HistoryItem*> item,
++		const QString &extension) const {
++	auto folder = Current().selfDestructingFolder;
++	if (folder.isEmpty()) {
++		folder = QDir(File::DefaultDownloadPath(_session)).filePath(
++			u"Self-destructing"_q);
++	}
++	QDir().mkpath(folder);
++	const auto name = u"%1_%2_%3.%4"_q
++		.arg(QDateTime::currentDateTime().toString(u"yyyy-MM-dd_HH-mm-ss"_q))
++		.arg(SafeName(item->history()->peer->name()))
++		.arg(item->id.bare)
++		.arg(extension);
++	return QDir(folder).filePath(name);
++}
++
++void TtlSaver::save(not_null<HistoryItem*> item, bool manual) {
++	const auto media = item->media();
++	if (!media) {
++		return;
++	}
++	const auto id = item->fullId();
++	for (const auto &task : _tasks) {
++		if (task.id == id) {
++			return;
++		}
++	}
++	auto task = Task{
++		.id = id,
++		.manual = manual,
++		.started = crl::now(),
++	};
++	if (const auto photo = media->photo()) {
++		task.path = targetPath(item, u"jpg"_q);
++		task.photo = photo->createMediaView();
++		task.photo->wanted(Data::PhotoSize::Large, id);
++	} else if (const auto document = media->document()) {
++		task.path = targetPath(item, ExtensionFor(document));
++		task.document = document;
++		document->save(
++			Data::FileOrigin(id),
++			task.path,
++			LoadFromCloudOrLocal,
++			false);
++	} else {
++		return;
++	}
++	_tasks.push_back(std::move(task));
++	if (!_timeout.isActive()) {
++		_timeout.callEach(kCheckEach);
++	}
++	process();
++}
++
++void TtlSaver::process() {
++	const auto now = crl::now();
++	auto finished = std::vector<std::pair<Task, bool>>();
++	for (auto i = _tasks.begin(); i != _tasks.end();) {
++		auto &task = *i;
++		auto done = false;
++		auto ok = false;
++		if (task.photo) {
++			if (task.photo->loaded()) {
++				done = true;
++				ok = task.photo->saveToFile(task.path);
++			}
++		} else if (task.document) {
++			if (!task.document->loading()) {
++				done = true;
++				ok = QFileInfo(task.path).size() > 0;
++			}
++		}
++		if (!done && (now - task.started) > kTaskTimeout) {
++			done = true;
++		}
++		if (done) {
++			finished.emplace_back(std::move(task), ok);
++			i = _tasks.erase(i);
++		} else {
++			++i;
++		}
++	}
++	if (_tasks.empty()) {
++		_timeout.cancel();
++	}
++	for (const auto &[task, ok] : finished) {
++		finish(task, ok);
++	}
++}
++
++void TtlSaver::finish(const Task &task, bool ok) {
++	if (!task.manual) {
++		return;
++	}
++	ShowToast(ok ? Text::SavedTo(task.path) : Text::SaveFailed());
++}
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/extras_ttl.h b/Telegram/SourceFiles/extras/extras_ttl.h
+new file mode 100644
+index 0000000..44eb2de
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/extras_ttl.h
+@@ -0,0 +1,66 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++#include "base/timer.h"
++#include "data/data_types.h"
++
++#include <vector>
++
++class HistoryItem;
++class DocumentData;
++
++namespace Data {
++class PhotoMedia;
++} // namespace Data
++
++namespace Main {
++class Session;
++} // namespace Main
++
++namespace Extras {
++
++// Saves a copy of media that was sent with a view timer (view once) to a
++// folder on this device.
++class TtlSaver final {
++public:
++	explicit TtlSaver(not_null<Main::Session*> session);
++	~TtlSaver();
++
++	[[nodiscard]] static bool Applies(not_null<HistoryItem*> item);
++
++	// Called for every new message, saves if the option is turned on.
++	void itemAdded(not_null<HistoryItem*> item);
++
++	// The person asked for it explicitly (context menu).
++	void save(not_null<HistoryItem*> item, bool manual);
++
++private:
++	struct Task {
++		FullMsgId id;
++		QString path;
++		std::shared_ptr<Data::PhotoMedia> photo;
++		DocumentData *document = nullptr;
++		bool manual = false;
++		crl::time started = 0;
++	};
++
++	void process();
++	void finish(const Task &task, bool ok);
++	[[nodiscard]] QString targetPath(
++		not_null<HistoryItem*> item,
++		const QString &extension) const;
++
++	const not_null<Main::Session*> _session;
++	std::vector<Task> _tasks;
++	base::Timer _timeout;
++	rpl::lifetime _lifetime;
++
++};
++
++} // namespace Extras
+diff --git a/Telegram/SourceFiles/extras/plugins/extras_plugins.cpp b/Telegram/SourceFiles/extras/plugins/extras_plugins.cpp
+new file mode 100644
+index 0000000..004c0ce
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/plugins/extras_plugins.cpp
+@@ -0,0 +1,739 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "extras/plugins/extras_plugins.h"
++
++#include "core/application.h"
++#include "core/core_settings.h"
++#include "data/data_media_types.h"
++#include "data/data_peer.h"
++#include "extras/extras_text.h"
++#include "extras/plugins/sdk/tgx_plugin.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "logs.h"
++#include "mainwindow.h"
++#include "settings.h"
++#include "ui/style/style_palette_colorizer.h"
++#include "ui/ui_utility.h"
++#include "ui/widgets/popup_menu.h"
++#include "window/themes/window_theme.h"
++#include "window/window_controller.h"
++
++#include "styles/style_menu_icons.h"
++
++#include <QtCore/QDir>
++#include <QtCore/QFile>
++#include <QtCore/QFileInfo>
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonObject>
++#include <QtCore/QLibrary>
++#include <QtCore/QUuid>
++
++// The opaque handle given to plugins. The C header declares the name in the
++// global namespace, so the definition lives here too.
++struct TgxPlugin {
++	struct Action {
++		QString title;
++		TgxActionCallback callback = nullptr;
++		void *user = nullptr;
++	};
++
++	QString id;
++	std::unique_ptr<QLibrary> library;
++	const TgxPluginVTable *vtable = nullptr;
++	bool running = false;
++
++	TgxEventCallback eventCallback = nullptr;
++	void *eventUser = nullptr;
++	std::vector<Action> messageActions;
++	std::vector<Action> mainMenuActions;
++	QJsonObject settings;
++};
++
++namespace Extras::Plugins {
++namespace {
++
++constexpr auto kPrefKey = std::string_view("extras_plugins_v1");
++constexpr auto kMaxIdLength = 128;
++
++struct Entry {
++	PluginInfo info;
++	QString file; // File name inside the folder of the plugin.
++	QJsonObject settings;
++	std::unique_ptr<TgxPlugin> plugin;
++};
++
++struct State {
++	std::vector<Entry> entries;
++	QStringList pendingRemove;
++	rpl::event_stream<> changes;
++	bool started = false;
++	bool paletteNotifyScheduled = false;
++};
++
++[[nodiscard]] State &PluginState() {
++	static auto result = State();
++	return result;
++}
++
++[[nodiscard]] QString PluginsFolder() {
++	return QDir(cWorkingDir()).filePath(u"tdata/plugins"_q);
++}
++
++[[nodiscard]] QString FolderOf(const QString &id) {
++	return QDir(PluginsFolder()).filePath(id);
++}
++
++[[nodiscard]] bool ValidId(const QString &id) {
++	if (id.isEmpty() || id.size() > kMaxIdLength || id.startsWith('.')) {
++		return false;
++	}
++	for (const auto ch : id) {
++		if (!ch.isLetterOrNumber()
++			&& ch != '.'
++			&& ch != '-'
++			&& ch != '_') {
++			return false;
++		}
++	}
++	return true;
++}
++
++[[nodiscard]] QString Utf8(const char *text) {
++	return text ? QString::fromUtf8(text) : QString();
++}
++
++[[nodiscard]] Entry *Find(const QString &id) {
++	for (auto &entry : PluginState().entries) {
++		if (entry.info.id == id) {
++			return &entry;
++		}
++	}
++	return nullptr;
++}
++
++[[nodiscard]] Entry *FindByPlugin(const TgxPlugin *plugin) {
++	for (auto &entry : PluginState().entries) {
++		if (entry.plugin.get() == plugin) {
++			return &entry;
++		}
++	}
++	return nullptr;
++}
++
++void Save() {
++	auto &state = PluginState();
++	auto list = QJsonArray();
++	for (const auto &entry : state.entries) {
++		auto object = QJsonObject();
++		object.insert(u"id"_q, entry.info.id);
++		object.insert(u"file"_q, entry.file);
++		object.insert(u"enabled"_q, entry.info.enabled);
++		object.insert(u"name"_q, entry.info.name);
++		object.insert(u"version"_q, entry.info.version);
++		object.insert(u"author"_q, entry.info.author);
++		object.insert(u"description"_q, entry.info.description);
++		object.insert(u"settings"_q, entry.settings);
++		list.push_back(object);
++	}
++	auto root = QJsonObject();
++	root.insert(u"plugins"_q, list);
++	root.insert(
++		u"pendingRemove"_q,
++		QJsonArray::fromStringList(state.pendingRemove));
++	Core::App().settings().writePref<QByteArray>(
++		kPrefKey,
++		QJsonDocument(root).toJson(QJsonDocument::Compact));
++	Core::App().saveSettingsDelayed();
++}
++
++void Load() {
++	auto &state = PluginState();
++	const auto bytes = Core::App().settings().readPref<QByteArray>(kPrefKey);
++	auto error = QJsonParseError();
++	const auto document = QJsonDocument::fromJson(bytes, &error);
++	if (bytes.isEmpty()
++		|| error.error != QJsonParseError::NoError
++		|| !document.isObject()) {
++		return;
++	}
++	const auto root = document.object();
++	for (const auto &value : root.value(u"pendingRemove"_q).toArray()) {
++		state.pendingRemove.push_back(value.toString());
++	}
++	for (const auto &value : root.value(u"plugins"_q).toArray()) {
++		const auto object = value.toObject();
++		auto entry = Entry();
++		entry.info.id = object.value(u"id"_q).toString();
++		entry.file = object.value(u"file"_q).toString();
++		if (!ValidId(entry.info.id)
++			|| entry.file.isEmpty()
++			|| entry.file.contains('/')
++			|| entry.file.contains('\\')) {
++			continue;
++		}
++		entry.info.enabled = object.value(u"enabled"_q).toBool();
++		entry.info.name = object.value(u"name"_q).toString();
++		entry.info.version = object.value(u"version"_q).toString();
++		entry.info.author = object.value(u"author"_q).toString();
++		entry.info.description = object.value(u"description"_q).toString();
++		entry.settings = object.value(u"settings"_q).toObject();
++		state.entries.push_back(std::move(entry));
++	}
++}
++
++void ProcessPendingRemove() {
++	auto &state = PluginState();
++	auto left = QStringList();
++	for (const auto &id : state.pendingRemove) {
++		if (ValidId(id) && !QDir(FolderOf(id)).removeRecursively()) {
++			left.push_back(id);
++		}
++	}
++	state.pendingRemove = left;
++}
++
++void RemoveStaging() {
++	const auto folder = QDir(PluginsFolder());
++	const auto leftovers = folder.entryList(
++		QStringList(u"_staging_*"_q),
++		QDir::Dirs | QDir::NoDotAndDotDot);
++	for (const auto &name : leftovers) {
++		QDir(folder.filePath(name)).removeRecursively();
++	}
++}
++
++// Loads the library and reads its description. Does not call init().
++[[nodiscard]] QString ProbeLibrary(
++		TgxPlugin &plugin,
++		const QString &path,
++		PluginInfo *info) {
++	plugin.library = std::make_unique<QLibrary>(path);
++	plugin.library->setLoadHints(QLibrary::ResolveAllSymbolsHint);
++	if (!plugin.library->load()) {
++		return plugin.library->errorString();
++	}
++	const auto get = reinterpret_cast<TgxPluginGetFn>(
++		plugin.library->resolve(TGX_ENTRY_SYMBOL));
++	if (!get) {
++		return u"missing symbol "_q + QString::fromLatin1(TGX_ENTRY_SYMBOL);
++	}
++	plugin.vtable = get(TGX_API_VERSION);
++	if (!plugin.vtable
++		|| plugin.vtable->struct_size < sizeof(TgxPluginVTable)
++		|| !plugin.vtable->info
++		|| !plugin.vtable->init) {
++		return u"unsupported plugin API version"_q;
++	}
++	const auto data = plugin.vtable->info;
++	if (data->struct_size < sizeof(TgxPluginInfo)) {
++		return u"bad plugin description"_q;
++	}
++	info->id = Utf8(data->id);
++	info->name = Utf8(data->name);
++	info->version = Utf8(data->version);
++	info->author = Utf8(data->author);
++	info->description = Utf8(data->description);
++	if (!ValidId(info->id)) {
++		return u"invalid plugin id"_q;
++	}
++	if (info->name.isEmpty()) {
++		info->name = info->id;
++	}
++	return QString();
++}
++
++// Host API implementation. Plugins call these through the function table.
++
++void ApiLog(TgxPlugin *self, int32_t level, const char *text) {
++	if (!self) {
++		return;
++	}
++	const auto prefix = (level >= TGX_LOG_ERROR)
++		? u"error"_q
++		: (level == TGX_LOG_WARN)
++		? u"warning"_q
++		: u"info"_q;
++	LOG(("Plugin %1 (%2): %3").arg(self->id).arg(prefix).arg(Utf8(text)));
++}
++
++void ApiShowToast(TgxPlugin *self, const char *text) {
++	if (!self || !text) {
++		return;
++	}
++	if (const auto window = Core::App().activeWindow()) {
++		window->showToast(Utf8(text));
++	}
++}
++
++int32_t ApiGetSetting(
++		TgxPlugin *self,
++		const char *key,
++		char *buffer,
++		int32_t bufferSize) {
++	if (!self || !key) {
++		return -1;
++	}
++	const auto name = Utf8(key);
++	if (!self->settings.contains(name)) {
++		return -1;
++	}
++	const auto value = self->settings.value(name).toString().toUtf8();
++	if (buffer && bufferSize > 0) {
++		const auto copy = std::min(int(value.size()), int(bufferSize) - 1);
++		memcpy(buffer, value.constData(), copy);
++		buffer[copy] = 0;
++	}
++	return int32_t(value.size());
++}
++
++void ApiSetSetting(TgxPlugin *self, const char *key, const char *value) {
++	if (!self || !key) {
++		return;
++	}
++	self->settings.insert(Utf8(key), Utf8(value));
++	if (const auto entry = FindByPlugin(self)) {
++		entry->settings = self->settings;
++		Save();
++	}
++}
++
++void ApiSubscribe(
++		TgxPlugin *self,
++		TgxEventCallback callback,
++		void *user) {
++	if (!self) {
++		return;
++	}
++	self->eventCallback = callback;
++	self->eventUser = user;
++}
++
++void ApiAddMessageAction(
++		TgxPlugin *self,
++		const char *title,
++		TgxActionCallback callback,
++		void *user) {
++	if (!self || !title || !callback) {
++		return;
++	}
++	self->messageActions.push_back({ Utf8(title), callback, user });
++}
++
++void ApiAddMainMenuAction(
++		TgxPlugin *self,
++		const char *title,
++		TgxActionCallback callback,
++		void *user) {
++	if (!self || !title || !callback) {
++		return;
++	}
++	self->mainMenuActions.push_back({ Utf8(title), callback, user });
++}
++
++int32_t ApiSetPaletteColor(TgxPlugin *self, const char *name, uint32_t rgba) {
++	if (!self || !name) {
++		return 1;
++	}
++	const auto latin = QByteArray(name);
++	const auto result = style::main_palette::setColor(
++		QLatin1String(latin.constData(), latin.size()),
++		uchar((rgba >> 24) & 0xFF),
++		uchar((rgba >> 16) & 0xFF),
++		uchar((rgba >> 8) & 0xFF),
++		uchar(rgba & 0xFF));
++	if (result != style::palette::SetResult::Ok) {
++		return 2;
++	}
++	auto &state = PluginState();
++	if (!state.paletteNotifyScheduled) {
++		state.paletteNotifyScheduled = true;
++		crl::on_main([] {
++			PluginState().paletteNotifyScheduled = false;
++			style::NotifyPaletteChanged();
++		});
++	}
++	return 0;
++}
++
++void *ApiNativeHandle(TgxPlugin *self, int32_t kind) {
++	if (!self) {
++		return nullptr;
++	}
++	if (kind == TGX_NATIVE_MAIN_WINDOW) {
++		if (const auto window = Core::App().activeWindow()) {
++			return static_cast<QWidget*>(window->widget().get());
++		}
++	}
++	return nullptr;
++}
++
++const TgxHostApi kHostApi = {
++	.struct_size = sizeof(TgxHostApi),
++	.api_version = TGX_API_VERSION,
++	.log = ApiLog,
++	.show_toast = ApiShowToast,
++	.get_setting = ApiGetSetting,
++	.set_setting = ApiSetSetting,
++	.subscribe = ApiSubscribe,
++	.add_message_action = ApiAddMessageAction,
++	.add_main_menu_action = ApiAddMainMenuAction,
++	.set_palette_color = ApiSetPaletteColor,
++	.native_handle = ApiNativeHandle,
++};
++
++void ClearHooks(TgxPlugin &plugin) {
++	plugin.messageActions.clear();
++	plugin.mainMenuActions.clear();
++	plugin.eventCallback = nullptr;
++	plugin.eventUser = nullptr;
++}
++
++// Returns an empty string on success.
++[[nodiscard]] QString StartPlugin(Entry &entry) {
++	if (!entry.plugin) {
++		auto plugin = std::make_unique<TgxPlugin>();
++		plugin->id = entry.info.id;
++		auto info = PluginInfo();
++		const auto path = QDir(FolderOf(entry.info.id)).filePath(entry.file);
++		const auto error = ProbeLibrary(*plugin, path, &info);
++		if (!error.isEmpty()) {
++			return error;
++		} else if (info.id != entry.info.id) {
++			return u"plugin id does not match the installed one"_q;
++		}
++		entry.info.name = info.name;
++		entry.info.version = info.version;
++		entry.info.author = info.author;
++		entry.info.description = info.description;
++		entry.plugin = std::move(plugin);
++	}
++	auto &plugin = *entry.plugin;
++	plugin.settings = entry.settings;
++	ClearHooks(plugin);
++	plugin.running = true;
++	const auto code = plugin.vtable->init(&kHostApi, &plugin);
++	if (code != 0) {
++		plugin.running = false;
++		ClearHooks(plugin);
++		return u"init() returned %1"_q.arg(code);
++	}
++	entry.info.running = true;
++	return QString();
++}
++
++void StopPlugin(Entry &entry) {
++	entry.info.running = false;
++	if (!entry.plugin || !entry.plugin->running) {
++		return;
++	}
++	auto &plugin = *entry.plugin;
++	plugin.running = false;
++	if (plugin.vtable && plugin.vtable->shutdown) {
++		plugin.vtable->shutdown();
++	}
++	ClearHooks(plugin);
++}
++
++[[nodiscard]] TgxMessage MakeMessage(
++		not_null<HistoryItem*> item,
++		const QByteArray &text,
++		bool deleted) {
++	auto flags = uint32_t(0);
++	if (item->out()) {
++		flags |= TGX_MSG_OUTGOING;
++	}
++	if (deleted) {
++		flags |= TGX_MSG_DELETED;
++	}
++	if (item->isPost()) {
++		flags |= TGX_MSG_CHANNEL_POST;
++	}
++	if (const auto media = item->media()) {
++		flags |= TGX_MSG_HAS_MEDIA;
++		if (media->ttlSeconds()) {
++			flags |= TGX_MSG_SELF_DESTRUCTING;
++		}
++	}
++	return TgxMessage{
++		.struct_size = sizeof(TgxMessage),
++		.peer_id = int64_t(item->history()->peer->id.value),
++		.msg_id = int64_t(item->id.bare),
++		.from_id = int64_t(item->from()->id.value),
++		.date = int32_t(item->date()),
++		.flags = flags,
++		.text = text.constData(),
++	};
++}
++
++void Dispatch(
++		int32_t kind,
++		not_null<HistoryItem*> item,
++		bool deleted) {
++	auto text = QByteArray();
++	auto built = false;
++	auto message = TgxMessage();
++	for (auto &entry : PluginState().entries) {
++		const auto plugin = entry.plugin.get();
++		if (!plugin || !plugin->running || !plugin->eventCallback) {
++			continue;
++		}
++		if (!built) {
++			built = true;
++			text = item->originalText().text.toUtf8();
++			message = MakeMessage(item, text, deleted);
++		}
++		plugin->eventCallback(plugin->eventUser, kind, &message);
++	}
++}
++
++// Menu callbacks look the plugin up again by id, so a plugin that was
++// removed while a menu was open is never called.
++void InvokeAction(
++		const QString &id,
++		bool mainMenu,
++		size_t index,
++		int64_t peer,
++		int64_t msg) {
++	const auto entry = Find(id);
++	if (!entry || !entry->plugin || !entry->plugin->running) {
++		return;
++	}
++	const auto &actions = mainMenu
++		? entry->plugin->mainMenuActions
++		: entry->plugin->messageActions;
++	if (index >= actions.size()) {
++		return;
++	}
++	const auto &action = actions[index];
++	const auto context = TgxActionContext{
++		.struct_size = sizeof(TgxActionContext),
++		.peer_id = peer,
++		.msg_id = msg,
++	};
++	action.callback(action.user, &context);
++}
++
++[[nodiscard]] QString ImportFile(
++		const QString &path,
++		const QString &staging) {
++	auto &state = PluginState();
++	const auto source = QFileInfo(path);
++	if (!source.isFile()) {
++		return u"file not found"_q;
++	} else if (!source.fileName().endsWith(
++			LibrarySuffix(),
++			Qt::CaseInsensitive)) {
++		return u"expected a %1 file"_q.arg(LibrarySuffix());
++	}
++
++	// Work with a private copy: the file that gets probed is exactly the
++	// file that gets installed, even if the original changes meanwhile.
++	if (!QDir().mkpath(staging)) {
++		return u"cannot create the plugins folder"_q;
++	}
++	const auto staged = QDir(staging).filePath(source.fileName());
++	if (!QFile::copy(path, staged)) {
++		return u"cannot copy the file"_q;
++	}
++
++	// Load the copy once, only to read the description, then unload it so
++	// that the file is released and can be moved.
++	auto info = PluginInfo();
++	auto error = QString();
++	{
++		auto probe = TgxPlugin();
++		error = ProbeLibrary(probe, staged, &info);
++		if (probe.library) {
++			probe.library->unload();
++		}
++	}
++	if (!error.isEmpty()) {
++		return error;
++	}
++
++	if (const auto existing = Find(info.id)) {
++		if (existing->plugin) {
++			return u"this plugin is already loaded; remove it, restart the "
++				"app and import it again"_q;
++		}
++		state.entries.erase(
++			state.entries.begin() + (existing - state.entries.data()));
++	}
++	const auto folder = FolderOf(info.id);
++	QDir(folder).removeRecursively();
++	if (!QDir().mkpath(folder)
++		|| !QFile::copy(staged, QDir(folder).filePath(source.fileName()))) {
++		return u"cannot install the file"_q;
++	}
++
++	auto entry = Entry();
++	entry.info = info;
++	entry.info.enabled = true;
++	entry.file = source.fileName();
++	state.entries.push_back(std::move(entry));
++	auto &added = state.entries.back();
++	added.info.error = StartPlugin(added);
++	Save();
++	state.changes.fire({});
++	return added.info.error.isEmpty()
++		? QString()
++		: Text::PluginsFailedToStart(added.info.error);
++}
++
++} // namespace
++
++QString LibrarySuffix() {
++#if defined Q_OS_WIN
++	return u".dll"_q;
++#elif defined Q_OS_MAC
++	return u".dylib"_q;
++#else
++	return u".so"_q;
++#endif
++}
++
++Host &Host::Instance() {
++	static auto result = Host();
++	return result;
++}
++
++void Host::start() {
++	auto &state = PluginState();
++	if (state.started) {
++		return;
++	}
++	state.started = true;
++	Load();
++	ProcessPendingRemove();
++	RemoveStaging();
++	for (auto &entry : state.entries) {
++		if (!entry.info.enabled) {
++			continue;
++		}
++		entry.info.error = StartPlugin(entry);
++		if (!entry.info.error.isEmpty()) {
++			LOG(("Plugin %1 failed: %2").arg(
++				entry.info.id,
++				entry.info.error));
++		}
++	}
++	Save();
++	state.changes.fire({});
++}
++
++void Host::finish() {
++	for (auto &entry : PluginState().entries) {
++		StopPlugin(entry);
++	}
++	// Libraries stay loaded until the process exits: unloading code that
++	// may still own Qt objects is not safe.
++}
++
++std::vector<PluginInfo> Host::list() const {
++	auto result = std::vector<PluginInfo>();
++	for (const auto &entry : PluginState().entries) {
++		result.push_back(entry.info);
++	}
++	return result;
++}
++
++rpl::producer<> Host::changes() const {
++	return PluginState().changes.events();
++}
++
++QString Host::import(const QString &path) {
++	const auto staging = QDir(PluginsFolder()).filePath(
++		u"_staging_"_q + QUuid::createUuid().toString(QUuid::Id128));
++	const auto result = ImportFile(path, staging);
++	QDir(staging).removeRecursively();
++	return result;
++}
++
++void Host::setEnabled(const QString &id, bool enabled) {
++	const auto entry = Find(id);
++	if (!entry || entry->info.enabled == enabled) {
++		return;
++	}
++	entry->info.enabled = enabled;
++	if (enabled) {
++		entry->info.error = StartPlugin(*entry);
++	} else {
++		StopPlugin(*entry);
++		entry->info.error = QString();
++	}
++	Save();
++	PluginState().changes.fire({});
++}
++
++void Host::remove(const QString &id) {
++	auto &state = PluginState();
++	const auto entry = Find(id);
++	if (!entry) {
++		return;
++	}
++	StopPlugin(*entry);
++	// A loaded library cannot be deleted on some systems, so the files are
++	// removed at the next start if they are still locked.
++	if (!QDir(FolderOf(id)).removeRecursively()) {
++		state.pendingRemove.push_back(id);
++	}
++	state.entries.erase(
++		state.entries.begin() + (entry - state.entries.data()));
++	Save();
++	state.changes.fire({});
++}
++
++void Host::fillMessageMenu(
++		not_null<Ui::PopupMenu*> menu,
++		not_null<HistoryItem*> item) {
++	const auto peer = int64_t(item->history()->peer->id.value);
++	const auto msg = int64_t(item->id.bare);
++	for (const auto &entry : PluginState().entries) {
++		if (!entry.plugin || !entry.plugin->running) {
++			continue;
++		}
++		const auto id = entry.info.id;
++		const auto &actions = entry.plugin->messageActions;
++		for (auto i = size_t(0); i != actions.size(); ++i) {
++			menu->addAction(
++				actions[i].title,
++				[=] { InvokeAction(id, false, i, peer, msg); },
++				&st::menuIconManage);
++		}
++	}
++}
++
++std::vector<MainMenuAction> Host::mainMenuActions() const {
++	auto result = std::vector<MainMenuAction>();
++	for (const auto &entry : PluginState().entries) {
++		if (!entry.plugin || !entry.plugin->running) {
++			continue;
++		}
++		const auto id = entry.info.id;
++		const auto &actions = entry.plugin->mainMenuActions;
++		for (auto i = size_t(0); i != actions.size(); ++i) {
++			result.push_back({
++				.title = actions[i].title,
++				.callback = [=] { InvokeAction(id, true, i, 0, 0); },
++			});
++		}
++	}
++	return result;
++}
++
++void Host::notifyNewMessage(not_null<HistoryItem*> item) {
++	Dispatch(TGX_EVENT_MESSAGE_NEW, item, false);
++}
++
++void Host::notifyDeletedMessage(not_null<HistoryItem*> item) {
++	Dispatch(TGX_EVENT_MESSAGE_DELETED, item, true);
++}
++
++} // namespace Extras::Plugins
+diff --git a/Telegram/SourceFiles/extras/plugins/extras_plugins.h b/Telegram/SourceFiles/extras/plugins/extras_plugins.h
+new file mode 100644
+index 0000000..f3a43b1
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/plugins/extras_plugins.h
+@@ -0,0 +1,71 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++class HistoryItem;
++
++namespace Ui {
++class PopupMenu;
++} // namespace Ui
++
++namespace Extras::Plugins {
++
++// ".dll", ".so" or ".dylib" depending on the platform.
++[[nodiscard]] QString LibrarySuffix();
++
++struct PluginInfo {
++	QString id;
++	QString name;
++	QString version;
++	QString author;
++	QString description;
++	bool enabled = false;
++	bool running = false;
++	QString error;
++};
++
++struct MainMenuAction {
++	QString title;
++	Fn<void()> callback;
++};
++
++// Loads native plugins (shared libraries with the C ABI from
++// plugins/sdk/tgx_plugin.h) and gives them hooks into the client.
++// Everything here lives on the main thread.
++class Host final {
++public:
++	[[nodiscard]] static Host &Instance();
++
++	void start();
++	void finish();
++
++	[[nodiscard]] std::vector<PluginInfo> list() const;
++	[[nodiscard]] rpl::producer<> changes() const;
++
++	// Copies the library into the plugins folder, loads it and starts it.
++	// Returns an empty string on success, otherwise a readable error.
++	[[nodiscard]] QString import(const QString &path);
++	void setEnabled(const QString &id, bool enabled);
++	void remove(const QString &id);
++
++	// Extension points used by the UI.
++	void fillMessageMenu(
++		not_null<Ui::PopupMenu*> menu,
++		not_null<HistoryItem*> item);
++	[[nodiscard]] std::vector<MainMenuAction> mainMenuActions() const;
++
++	// Events.
++	void notifyNewMessage(not_null<HistoryItem*> item);
++	void notifyDeletedMessage(not_null<HistoryItem*> item);
++
++private:
++	Host() = default;
++
++};
++
++} // namespace Extras::Plugins
+diff --git a/Telegram/SourceFiles/extras/plugins/sdk/example/CMakeLists.txt b/Telegram/SourceFiles/extras/plugins/sdk/example/CMakeLists.txt
+new file mode 100644
+index 0000000..08f198c
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/plugins/sdk/example/CMakeLists.txt
+@@ -0,0 +1,17 @@
++cmake_minimum_required(VERSION 3.16)
++project(tgx_hello_plugin LANGUAGES CXX)
++
++add_library(hello_plugin SHARED hello_plugin.cpp)
++target_compile_features(hello_plugin PRIVATE cxx_std_17)
++set_target_properties(hello_plugin PROPERTIES
++    PREFIX ""
++    CXX_VISIBILITY_PRESET hidden
++    VISIBILITY_INLINES_HIDDEN ON)
++
++# A tiny stand-in for the client: loads a plugin, feeds it events and clicks
++# its menu actions. Handy for developing a plugin without the full client.
++add_executable(mock_host mock_host.cpp)
++target_compile_features(mock_host PRIVATE cxx_std_17)
++if (UNIX)
++    target_link_libraries(mock_host PRIVATE ${CMAKE_DL_LIBS})
++endif()
+diff --git a/Telegram/SourceFiles/extras/plugins/sdk/example/hello_plugin.cpp b/Telegram/SourceFiles/extras/plugins/sdk/example/hello_plugin.cpp
+new file mode 100644
+index 0000000..aa0027a
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/plugins/sdk/example/hello_plugin.cpp
+@@ -0,0 +1,102 @@
++// Example plugin for the Extras plugin API (C ABI, version 1).
++//
++// What it shows:
++//  - a message context menu action and a main menu action;
++//  - a subscription to message events (new / deleted);
++//  - per-plugin settings;
++//  - changing the interface colors through the palette API.
++//
++// Build:  cmake -S . -B build && cmake --build build
++// Install: Settings > Advanced > Extras > Import plugin...
++
++#include "../tgx_plugin.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace {
++
++const TgxHostApi *g_host = nullptr;
++TgxPlugin *g_self = nullptr;
++int g_deleted = 0;
++bool g_tinted = false;
++
++void Say(const std::string &text) {
++	g_host->show_toast(g_self, text.c_str());
++}
++
++void OnEvent(void *, int32_t kind, const TgxMessage *message) {
++	if (kind == TGX_EVENT_MESSAGE_DELETED) {
++		++g_deleted;
++		Say("Kept a deleted message (" + std::to_string(g_deleted)
++			+ " in this session): " + std::string(message->text).substr(0, 40));
++	}
++}
++
++void OnMessageAction(void *, const TgxActionContext *context) {
++	char buffer[128];
++	std::snprintf(
++		buffer,
++		sizeof(buffer),
++		"Message id %lld in peer %lld",
++		static_cast<long long>(context->msg_id),
++		static_cast<long long>(context->peer_id));
++	Say(buffer);
++}
++
++void OnTint(void *, const TgxActionContext *) {
++	g_tinted = !g_tinted;
++	// 0xRRGGBBAA. The keys are the ones used by Telegram theme files.
++	const auto color = g_tinted ? 0xD6F5E4FFu : 0xEFFDDEFFu;
++	if (g_host->set_palette_color(g_self, "msgOutBg", color) != 0) {
++		Say("This palette key is not available");
++	}
++}
++
++int32_t Init(const TgxHostApi *host, TgxPlugin *self) {
++	g_host = host;
++	g_self = self;
++
++	char value[16] = {};
++	int launches = 0;
++	if (host->get_setting(self, "launches", value, sizeof(value)) >= 0) {
++		launches = std::atoi(value);
++	}
++	std::snprintf(value, sizeof(value), "%d", launches + 1);
++	host->set_setting(self, "launches", value);
++	host->log(self, TGX_LOG_INFO, "hello plugin started");
++
++	host->subscribe(self, &OnEvent, nullptr);
++	host->add_message_action(self, "Hello: show message id", &OnMessageAction, nullptr);
++	host->add_main_menu_action(self, "Hello: toggle green tint", &OnTint, nullptr);
++	return 0;
++}
++
++void Shutdown() {
++	g_host = nullptr;
++	g_self = nullptr;
++}
++
++const TgxPluginInfo kInfo = {
++	sizeof(TgxPluginInfo),
++	"com.example.hello",
++	"Hello plugin",
++	"1.0",
++	"Extras SDK",
++	"Example: events, menu actions, settings and palette changes.",
++};
++
++const TgxPluginVTable kVTable = {
++	sizeof(TgxPluginVTable),
++	&kInfo,
++	&Init,
++	&Shutdown,
++};
++
++} // namespace
++
++extern "C" TGX_EXPORT const TgxPluginVTable *tgx_plugin_get(
++		uint32_t host_api_version) {
++	return (host_api_version == TGX_API_VERSION) ? &kVTable : nullptr;
++}
+diff --git a/Telegram/SourceFiles/extras/plugins/sdk/example/mock_host.cpp b/Telegram/SourceFiles/extras/plugins/sdk/example/mock_host.cpp
+new file mode 100644
+index 0000000..765afc9
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/plugins/sdk/example/mock_host.cpp
+@@ -0,0 +1,141 @@
++// A stand-in for the client that implements the host side of the plugin API
++// with printf. Usage: mock_host path/to/plugin.so
++
++#include "../tgx_plugin.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++struct TgxPlugin {
++	std::map<std::string, std::string> settings;
++	TgxEventCallback event = nullptr;
++	void *eventUser = nullptr;
++	struct Action {
++		std::string title;
++		TgxActionCallback callback;
++		void *user;
++	};
++	std::vector<Action> message, mainMenu;
++};
++
++namespace {
++
++void Log(TgxPlugin *, int32_t level, const char *text) {
++	std::printf("[log %d] %s\n", level, text);
++}
++void Toast(TgxPlugin *, const char *text) {
++	std::printf("[toast] %s\n", text);
++}
++int32_t Get(TgxPlugin *self, const char *key, char *buffer, int32_t size) {
++	const auto i = self->settings.find(key);
++	if (i == self->settings.end()) {
++		return -1;
++	}
++	if (buffer && size > 0) {
++		std::snprintf(buffer, size, "%s", i->second.c_str());
++	}
++	return int32_t(i->second.size());
++}
++void Set(TgxPlugin *self, const char *key, const char *value) {
++	self->settings[key] = value ? value : "";
++}
++void Subscribe(TgxPlugin *self, TgxEventCallback callback, void *user) {
++	self->event = callback;
++	self->eventUser = user;
++}
++void AddMessage(TgxPlugin *self, const char *title, TgxActionCallback cb, void *user) {
++	self->message.push_back({ title, cb, user });
++}
++void AddMain(TgxPlugin *self, const char *title, TgxActionCallback cb, void *user) {
++	self->mainMenu.push_back({ title, cb, user });
++}
++int32_t Palette(TgxPlugin *, const char *name, uint32_t rgba) {
++	std::printf("[palette] %s = %08X\n", name, rgba);
++	return 0;
++}
++void *Native(TgxPlugin *, int32_t) {
++	return nullptr;
++}
++
++const TgxHostApi kApi = {
++	sizeof(TgxHostApi), TGX_API_VERSION,
++	&Log, &Toast, &Get, &Set, &Subscribe, &AddMessage, &AddMain, &Palette, &Native,
++};
++
++} // namespace
++
++int main(int argc, char **argv) {
++	if (argc < 2) {
++		std::fprintf(stderr, "usage: %s plugin-library\n", argv[0]);
++		return 2;
++	}
++#ifdef _WIN32
++	const auto library = LoadLibraryA(argv[1]);
++	const auto get = library
++		? reinterpret_cast<TgxPluginGetFn>(GetProcAddress(library, TGX_ENTRY_SYMBOL))
++		: nullptr;
++#else
++	void *library = dlopen(argv[1], RTLD_NOW);
++	const auto get = library
++		? reinterpret_cast<TgxPluginGetFn>(dlsym(library, TGX_ENTRY_SYMBOL))
++		: nullptr;
++#endif
++	if (!get) {
++		std::fprintf(stderr, "cannot load the plugin or find %s\n", TGX_ENTRY_SYMBOL);
++		return 1;
++	}
++	const auto vtable = get(TGX_API_VERSION);
++	if (!vtable || vtable->struct_size < sizeof(TgxPluginVTable) || !vtable->info) {
++		std::fprintf(stderr, "unsupported plugin\n");
++		return 1;
++	}
++	std::printf("plugin: %s %s by %s (%s)\n",
++		vtable->info->name, vtable->info->version,
++		vtable->info->author, vtable->info->id);
++
++	TgxPlugin self;
++	for (auto round = 0; round != 2; ++round) {
++		if (const auto code = vtable->init(&kApi, &self)) {
++			std::fprintf(stderr, "init failed: %d\n", code);
++			return 1;
++		}
++		std::printf("registered: event=%s, %zu message action(s), %zu main menu action(s)\n",
++			self.event ? "yes" : "no", self.message.size(), self.mainMenu.size());
++
++		const TgxMessage message = {
++			sizeof(TgxMessage), 1234, 77, 1234, 1700000000,
++			TGX_MSG_DELETED, "This message was deleted by the sender",
++		};
++		if (self.event) {
++			self.event(self.eventUser, TGX_EVENT_MESSAGE_NEW, &message);
++			self.event(self.eventUser, TGX_EVENT_MESSAGE_DELETED, &message);
++		}
++		const TgxActionContext context = { sizeof(TgxActionContext), 1234, 77 };
++		for (const auto &action : self.message) {
++			std::printf("click: %s\n", action.title.c_str());
++			action.callback(action.user, &context);
++		}
++		for (const auto &action : self.mainMenu) {
++			std::printf("click: %s\n", action.title.c_str());
++			action.callback(action.user, &context);
++			action.callback(action.user, &context);
++		}
++		vtable->shutdown();
++		// The host drops everything the plugin registered.
++		self.event = nullptr;
++		self.message.clear();
++		self.mainMenu.clear();
++		std::printf("-- restarted --\n");
++	}
++	return 0;
++}
+diff --git a/Telegram/SourceFiles/extras/plugins/sdk/tgx_plugin.h b/Telegram/SourceFiles/extras/plugins/sdk/tgx_plugin.h
+new file mode 100644
+index 0000000..99fbfca
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/plugins/sdk/tgx_plugin.h
+@@ -0,0 +1,168 @@
++/*
++Extras plugin SDK (stable C ABI, version 1).
++
++A plugin is a shared library (.dll / .so / .dylib) that exports exactly one
++symbol:
++
++    const TgxPluginVTable *tgx_plugin_get(uint32_t host_api_version);
++
++The host calls it right after loading the library. Return NULL if the
++requested host API version is not supported. Everything else happens through
++the vtable that the function returns and the TgxHostApi table that the host
++passes to init().
++
++Rules:
++ - All host functions must be called from the main (UI) thread, from inside
++   init(), an event callback or an action callback.
++ - Strings are UTF-8. Pointers passed to callbacks are valid only for the
++   duration of the callback.
++ - Plugins are native code and run with the full rights of the application.
++*/
++#ifndef TGX_PLUGIN_H
++#define TGX_PLUGIN_H
++
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#if defined(_WIN32)
++#define TGX_EXPORT __declspec(dllexport)
++#else
++#define TGX_EXPORT __attribute__((visibility("default")))
++#endif
++
++#define TGX_API_VERSION 1
++#define TGX_ENTRY_SYMBOL "tgx_plugin_get"
++
++enum TgxLogLevel {
++	TGX_LOG_INFO = 0,
++	TGX_LOG_WARN = 1,
++	TGX_LOG_ERROR = 2
++};
++
++enum TgxMessageFlags {
++	TGX_MSG_OUTGOING = 1u << 0,
++	TGX_MSG_DELETED = 1u << 1, /* removed on the server, kept locally */
++	TGX_MSG_HAS_MEDIA = 1u << 2,
++	TGX_MSG_SELF_DESTRUCTING = 1u << 3,
++	TGX_MSG_CHANNEL_POST = 1u << 4
++};
++
++enum TgxEventKind {
++	TGX_EVENT_MESSAGE_NEW = 1,
++	TGX_EVENT_MESSAGE_DELETED = 2
++};
++
++enum TgxNativeHandle {
++	TGX_NATIVE_MAIN_WINDOW = 1 /* QWidget*, same Qt build required */
++};
++
++/*
++peer_id / from_id use the client's internal peer id layout:
++  bare id = value & 0xFFFFFFFFFFFF
++  kind    = (value >> 48) & 0xFF   (0 - user, 1 - chat, 2 - channel)
++*/
++typedef struct TgxMessage {
++	uint32_t struct_size;
++	int64_t peer_id;
++	int64_t msg_id;
++	int64_t from_id;
++	int32_t date;
++	uint32_t flags;
++	const char *text; /* UTF-8, never NULL */
++} TgxMessage;
++
++typedef struct TgxActionContext {
++	uint32_t struct_size;
++	int64_t peer_id; /* 0 when the action is not tied to a message */
++	int64_t msg_id;
++} TgxActionContext;
++
++typedef void (*TgxEventCallback)(
++	void *user,
++	int32_t kind,
++	const TgxMessage *message);
++
++typedef void (*TgxActionCallback)(
++	void *user,
++	const TgxActionContext *context);
++
++typedef struct TgxPlugin TgxPlugin; /* opaque, owned by the host */
++
++typedef struct TgxHostApi {
++	uint32_t struct_size;
++	uint32_t api_version;
++
++	void (*log)(TgxPlugin *self, int32_t level, const char *utf8);
++	void (*show_toast)(TgxPlugin *self, const char *utf8);
++
++	/* Per-plugin key/value storage. get_setting copies the value into
++	   buffer (NUL-terminated, truncated if needed) and returns the full
++	   length of the value in bytes, or -1 if the key is not set. */
++	int32_t (*get_setting)(
++		TgxPlugin *self,
++		const char *key,
++		char *buffer,
++		int32_t buffer_size);
++	void (*set_setting)(
++		TgxPlugin *self,
++		const char *key,
++		const char *value);
++
++	/* One subscription per plugin; a new call replaces the previous one. */
++	void (*subscribe)(
++		TgxPlugin *self,
++		TgxEventCallback callback,
++		void *user);
++
++	/* Interface extension points. Entries disappear when the plugin is
++	   disabled or removed. */
++	void (*add_message_action)(
++		TgxPlugin *self,
++		const char *title,
++		TgxActionCallback callback,
++		void *user);
++	void (*add_main_menu_action)(
++		TgxPlugin *self,
++		const char *title,
++		TgxActionCallback callback,
++		void *user);
++
++	/* name is a key of the active Telegram palette, for example
++	   "windowBg" or "historyTextInFg"; rgba is 0xRRGGBBAA.
++	   Returns 0 on success, non-zero if the key is unknown. */
++	int32_t (*set_palette_color)(
++		TgxPlugin *self,
++		const char *name,
++		uint32_t rgba);
++
++	/* Unstable: raw pointers to host objects. */
++	void *(*native_handle)(TgxPlugin *self, int32_t kind);
++} TgxHostApi;
++
++typedef struct TgxPluginInfo {
++	uint32_t struct_size;
++	const char *id; /* unique, reverse-DNS style: "com.example.hello" */
++	const char *name;
++	const char *version;
++	const char *author;
++	const char *description;
++} TgxPluginInfo;
++
++typedef struct TgxPluginVTable {
++	uint32_t struct_size;
++	const TgxPluginInfo *info;
++	int32_t (*init)(const TgxHostApi *host, TgxPlugin *self); /* 0 = OK */
++	void (*shutdown)(void);
++} TgxPluginVTable;
++
++typedef const TgxPluginVTable *(*TgxPluginGetFn)(uint32_t host_api_version);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* TGX_PLUGIN_H */
+diff --git a/Telegram/SourceFiles/extras/tests/extras_merge_test.cpp b/Telegram/SourceFiles/extras/tests/extras_merge_test.cpp
+new file mode 100644
+index 0000000..6f441ea
+--- /dev/null
++++ b/Telegram/SourceFiles/extras/tests/extras_merge_test.cpp
+@@ -0,0 +1,163 @@
++// Standalone test for extras/extras_merge.h:
++//   g++ -std=c++20 -Wall -Wextra extras_merge_test.cpp -o merge_test && ./merge_test
++
++#include "../extras_merge.h"
++
++#include <algorithm>
++#include <cassert>
++#include <functional>
++#include <cstdio>
++#include <map>
++#include <set>
++
++using namespace Extras;
++
++namespace {
++
++constexpr int64_t kMax = 1000000;
++
++using Slice = std::vector<int64_t>;
++
++// Same selection as DeletedMessages::extend(), on plain ids.
++Slice Extend(
++		const std::set<int64_t> &ghosts,
++		const Slice &slice,
++		const IdRange &range) {
++	if (range.empty() || ghosts.empty()) {
++		return slice;
++	}
++	const auto present = std::set<int64_t>(slice.begin(), slice.end());
++	auto injected = std::vector<std::pair<int64_t, int64_t>>();
++	for (auto i = ghosts.lower_bound(range.low); i != ghosts.end(); ++i) {
++		if (*i >= range.high) {
++			break;
++		} else if (!present.contains(*i)) {
++			injected.emplace_back(*i, *i);
++		}
++	}
++	if (injected.empty()) {
++		return slice;
++	}
++	return MergeDescending(slice, std::move(injected), [](int64_t id) {
++		return id;
++	});
++}
++
++Slice Range(int64_t from, int64_t to) { // Descending, inclusive.
++	auto result = Slice();
++	for (auto id = from; id >= to; --id) {
++		result.push_back(id);
++	}
++	return result;
++}
++
++void Check(bool ok, const char *what) {
++	std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
++	if (!ok) {
++		std::exit(1);
++	}
++}
++
++} // namespace
++
++int main() {
++	// First load of a chat: nothing is known yet.
++	{
++		const auto slice = Range(100, 90);
++		const auto range = OlderSliceRange(0, slice, kMax);
++		Check(range.low == 90 && range.high == kMax, "older/first: range");
++		// 95 was deleted (gap), 120 was deleted after the newest message
++		// the server still has, 50 is far below the slice.
++		const auto got = Extend({ 95, 120, 50 }, slice, range);
++		auto expected = Slice{ 120 };
++		for (auto id : Range(100, 96)) expected.push_back(id);
++		expected.push_back(95);
++		for (auto id : Range(94, 90)) expected.push_back(id);
++		Check(got == expected, "older/first: ghosts at the top and inside");
++	}
++	// Paging up. The server does not return 85: it was deleted.
++	{
++		auto slice = Range(89, 86);
++		for (auto id : Range(84, 80)) slice.push_back(id);
++		const auto range = OlderSliceRange(90, slice, kMax);
++		Check(range.low == 80 && range.high == 90, "older/page: range");
++		const auto got = Extend({ 85, 91, 70 }, slice, range);
++		Check(got.size() == slice.size() + 1, "older/page: one ghost added");
++		Check(got[4] == 85 && got[3] == 86 && got[5] == 84,
++			"older/page: ghost in the right place");
++		Check(std::is_sorted(got.begin(), got.end(), std::greater<>()),
++			"older/page: result stays newest first");
++	}
++	// Reaching the top: empty slice.
++	{
++		const auto range = OlderSliceRange(50, {}, kMax);
++		Check(range.low == 0 && range.high == 50, "older/empty: range");
++		const auto got = Extend({ 40, 10, 60 }, {}, range);
++		Check((got == Slice{ 40, 10 }), "older/empty: everything below known");
++	}
++	// Empty chat.
++	{
++		const auto range = OlderSliceRange(0, {}, kMax);
++		const auto got = Extend({ 5, 7 }, {}, range);
++		Check((got == Slice{ 7, 5 }), "older/empty chat: all ghosts, newest first");
++	}
++	// Stale slice that is entirely above what we know must not crash or
++	// produce an inverted range.
++	{
++		const auto range = OlderSliceRange(50, Range(80, 70), kMax);
++		Check(range.low == 50 && range.high == 50 && range.empty(),
++			"older/stale: empty range");
++	}
++	// Newer slices. The server does not return 105: it was deleted.
++	{
++		auto slice = Range(110, 106);
++		for (auto id : Range(104, 101)) slice.push_back(id);
++		const auto range = NewerSliceRange(100, slice, kMax);
++		Check(range.low == 101 && range.high == 111, "newer: range");
++		const auto got = Extend({ 105, 99, 111, 200 }, slice, range);
++		Check(got.size() == slice.size() + 1, "newer: one ghost added");
++		Check(got[5] == 105 && got[4] == 106 && got[6] == 104,
++			"newer: ghost in the right place");
++		Check(std::is_sorted(got.begin(), got.end(), std::greater<>()),
++			"newer: result stays newest first");
++	}
++	{
++		Check(NewerSliceRange(0, {}, kMax).empty(),
++			"newer/empty without anchor: nothing to do");
++		const auto range = NewerSliceRange(100, {}, kMax);
++		Check(range.low == 101 && range.high == kMax, "newer/empty: range");
++		const auto got = Extend({ 99, 150, 160 }, {}, range);
++		Check((got == Slice{ 160, 150 }), "newer/empty: ghosts after the end");
++	}
++	{
++		// Around-message load: the history is empty, the slice defines it.
++		auto slice = Range(60, 56);
++		for (auto id : Range(54, 51)) slice.push_back(id);
++		const auto range = NewerSliceRange(0, slice, kMax);
++		Check(range.low == 51 && range.high == 61, "newer/anchored by slice");
++		const auto got = Extend({ 55, 10, 90 }, slice, range);
++		Check(got.size() == slice.size() + 1 && got[5] == 55,
++			"newer/anchored: only ghosts inside the slice range");
++	}
++	// MergeDescending corner cases.
++	{
++		const auto got = MergeDescending(
++			Slice{ 10, 9, 8 },
++			std::vector<std::pair<int64_t, int64_t>>{ { 20, 20 }, { 1, 1 } },
++			[](int64_t id) { return id; });
++		Check((got == Slice{ 20, 10, 9, 8, 1 }), "merge: before and after");
++		const auto same = MergeDescending(
++			Slice{ 3, 2, 1 },
++			std::vector<std::pair<int64_t, int64_t>>(),
++			[](int64_t id) { return id; });
++		Check((same == Slice{ 3, 2, 1 }), "merge: nothing to inject");
++		const auto unsorted = MergeDescending(
++			Slice{ 50, 40 },
++			std::vector<std::pair<int64_t, int64_t>>{ { 41, 41 }, { 45, 45 }, { 60, 60 } },
++			[](int64_t id) { return id; });
++		Check((unsorted == Slice{ 60, 50, 45, 41, 40 }),
++			"merge: unsorted injected input");
++	}
++	std::printf("all good\n");
++	return 0;
++}
+diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
+index 46cebe1..c84ce98 100644
+--- a/Telegram/SourceFiles/history/history.cpp
++++ b/Telegram/SourceFiles/history/history.cpp
+@@ -51,6 +51,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_star_gift.h"
+ #include "data/data_todo_list.h"
+ #include "data/data_user.h"
++#include "extras/extras_session.h"
+ #include "dialogs/ui/dialogs_layout.h"
+ #include "dialogs/dialogs_indexed_list.h"
+ #include "history/view/history_view_element.h"
+@@ -633,6 +634,12 @@ not_null<HistoryItem*> History::createItem(
+ 	const auto result = message.match([&](const auto &data) {
+ 		return makeMessage(id, data, localFlags);
+ 	});
++	if (!(localFlags & (MessageFlag::IsOrWasScheduled
++		| MessageFlag::ShortcutMessage
++		| MessageFlag::Ephemeral
++		| MessageFlag::Local))) {
++		session().extras().deleted().capture(this, id, message);
++	}
+ 	if (newMessage && result->out() && result->isRegular()) {
+ 		session().topPeers().increment(peer, result->date());
+ 		if (result->starsPaid()) {
+@@ -1905,22 +1912,28 @@ void History::addEdgesToSharedMedia() {
+ 	}
+ }
+ 
+-void History::addOlderSlice(const QVector<MTPMessage> &slice) {
++void History::addOlderSlice(const QVector<MTPMessage> &original) {
++	if (!original.isEmpty()) {
++		if (const auto newest = maxMsgId()) {
++			// WHY: a stale latest-page answer can arrive after older
++			// messages were loaded; prepending it would break the order
++			// of blocks.
++			const auto older = [&](const MTPMessage &message) {
++				return IdFromMessage(message) <= newest;
++			};
++			if (ranges::none_of(original, older)) {
++				return;
++			}
++		}
++	}
++	const auto slice = session().extras().deleted().extendOlder(
++		this,
++		original);
+ 	if (slice.isEmpty()) {
+ 		_loadedAtTop = true;
+ 		checkLocalMessages();
+ 		return;
+ 	}
+-	if (const auto newest = maxMsgId()) {
+-		// WHY: a stale latest-page answer can arrive after older messages
+-		// were loaded; prepending it would break the order of blocks.
+-		const auto older = [&](const MTPMessage &message) {
+-			return IdFromMessage(message) <= newest;
+-		};
+-		if (ranges::none_of(slice, older)) {
+-			return;
+-		}
+-	}
+ 
+ 	if (const auto added = createItems(slice); !added.empty()) {
+ 		addCreatedOlderSlice(added);
+@@ -1954,16 +1967,19 @@ void History::addCreatedOlderSlice(
+ 	addToSharedMedia(items);
+ }
+ 
+-void History::addNewerSlice(const QVector<MTPMessage> &slice) {
++void History::addNewerSlice(const QVector<MTPMessage> &original) {
+ 	bool wasLoadedAtBottom = loadedAtBottom();
+ 
+-	if (slice.isEmpty()) {
++	if (original.isEmpty()) {
+ 		_loadedAtBottom = true;
+ 		if (!lastMessage()) {
+ 			setLastMessage(lastAvailableMessage());
+ 		}
+ 	}
+ 
++	const auto slice = session().extras().deleted().extendNewer(
++		this,
++		original);
+ 	if (const auto added = createItems(slice); !added.empty()) {
+ 		Assert(!isBuildingFrontBlock());
+ 
+diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFiles/history/history_item.cpp
+index 35d7420..b609fed 100644
+--- a/Telegram/SourceFiles/history/history_item.cpp
++++ b/Telegram/SourceFiles/history/history_item.cpp
+@@ -50,6 +50,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_todo_list.h"
+ #include "data/data_user.h"
+ #include "data/data_web_page.h"
++#include "extras/extras_session.h"
++#include "extras/extras_settings.h"
+ #include "history/view/media/history_view_media_grouped.h"
+ #include "history/view/history_view_item_preview.h"
+ #include "history/view/history_view_message.h"
+@@ -110,7 +112,9 @@ template <typename T>
+ [[nodiscard]] bool ShowTtlMediaAsExpired(
+ 		not_null<HistoryItem*> item,
+ 		const MTPMessageMedia &media) {
+-	if (item->out() || item->hasUnreadMediaFlag()) {
++	if (item->out()
++		|| item->hasUnreadMediaFlag()
++		|| Extras::Current().keepOneTime) {
+ 		return false;
+ 	}
+ 	return media.match([](const MTPDmessageMediaPhoto &data) {
+@@ -431,15 +435,21 @@ std::unique_ptr<Data::Media> HistoryItem::CreateMedia(
+ 				"without photo and without ttl_seconds."));
+ 			return nullptr;
+ 		}
++		const auto keepOneTime = Extras::KeepOneTimeMedia(
++			item,
++			media.vttl_seconds().has_value());
+ 		return photo->match([&](const MTPDphoto &photo) -> Result {
+ 			using Args = Data::MediaPhoto::Args;
+ 			return std::make_unique<Data::MediaPhoto>(
+ 				item,
+ 				item->history()->owner().processPhoto(photo),
+ 				Args{
+-					.ttlSeconds = media.vttl_seconds().value_or_empty(),
++					.ttlSeconds = (keepOneTime
++						? 0
++						: media.vttl_seconds().value_or_empty()),
+ 					.spoiler = (media.is_spoiler()
+-						|| media.vttl_seconds().has_value()),
++						|| (!keepOneTime
++							&& media.vttl_seconds().has_value())),
+ 				});
+ 		}, [](const MTPDphotoEmpty &) -> Result {
+ 			return nullptr;
+@@ -452,13 +462,18 @@ std::unique_ptr<Data::Media> HistoryItem::CreateMedia(
+ 				"without document and without ttl_seconds."));
+ 			return nullptr;
+ 		}
++		const auto keepOneTime = Extras::KeepOneTimeMedia(
++			item,
++			media.vttl_seconds().has_value());
+ 		return document->match([&](const MTPDdocument &document) -> Result {
+ 			const auto list = media.valt_documents();
+ 			const auto owner = &item->history()->owner();
+ 			const auto data = owner->processDocument(document, list);
+ 			using Args = Data::MediaFile::Args;
+ 			return std::make_unique<Data::MediaFile>(item, data, Args{
+-				.ttlSeconds = media.vttl_seconds().value_or_empty(),
++				.ttlSeconds = (keepOneTime
++					? 0
++					: media.vttl_seconds().value_or_empty()),
+ 				.videoCover = (media.vvideo_cover()
+ 					? owner->processPhoto(*media.vvideo_cover()).get()
+ 					: nullptr),
+@@ -466,7 +481,8 @@ std::unique_ptr<Data::Media> HistoryItem::CreateMedia(
+ 				.hasQualitiesList = list && !list->v.isEmpty(),
+ 				.skipPremiumEffect = media.is_nopremium(),
+ 				.spoiler = (media.is_spoiler()
+-					|| (media.vttl_seconds().has_value()
++					|| (!keepOneTime
++						&& media.vttl_seconds().has_value()
+ 						&& media.is_video())),
+ 			});
+ 		}, [](const MTPDdocumentEmpty &) -> Result {
+@@ -629,6 +645,10 @@ HistoryItem::HistoryItem(
+ 		createComponents(data);
+ 		if (const auto media = data.vmedia()) {
+ 			setMedia(*media);
++			if (Extras::IsOneTimeMedia(this)) {
++				// Reading it would make the server delete the media.
++				_flags &= ~MessageFlag::MediaIsUnread;
++			}
+ 		}
+ 		if (const auto media = _media.get()) {
+ 			if (media->ttlSeconds()
+diff --git a/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp b/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+index dfdeeb5..f6ec79b 100644
+--- a/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+@@ -14,6 +14,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_channel.h"
+ #include "data/data_message_reactions.h"
+ #include "data/data_session.h"
++#include "extras/extras_deleted.h"
++#include "extras/extras_text.h"
+ #include "history/view/media/history_view_media.h"
+ #include "history/view/history_view_cursor_state.h"
+ #include "history/view/history_view_message.h"
+@@ -506,12 +508,16 @@ void BottomInfo::layoutDateText() {
+ 		: QString();
+ 	const auto author = _data.author;
+ 	const auto prefix = !author.isEmpty() ? u", "_q : QString();
+-	const auto date = editedPrimary
++	const auto deletedMark = (_data.flags & Data::Flag::Deleted)
++		? (Extras::Text::Deleted() + ' ')
++		: QString();
++	const auto shownDate = editedPrimary
+ 		? FormatEditedDate(_data.date, _data.editedDate)
+ 		: edited + ((_data.flags
+ 			& (Data::Flag::ForwardedDate | Data::Flag::FullDate))
+ 		? Ui::FormatDateTimeSavedFrom(_data.date)
+ 		: QLocale().toString(_data.date.time(), QLocale::ShortFormat));
++	const auto date = deletedMark + shownDate;
+ 	const auto afterAuthor = prefix + date;
+ 	const auto afterAuthorWidth = st::msgDateFont->width(afterAuthor);
+ 	const auto authorWidth = st::msgDateFont->width(author);
+@@ -671,6 +677,9 @@ BottomInfo::Data BottomInfoDataFromMessage(not_null<Message*> message) {
+ 	auto result = BottomInfo::Data();
+ 	result.date = message->dateTime();
+ 	result.effectId = item->effectId();
++	if (Extras::IsDeleted(item)) {
++		result.flags |= Flag::Deleted;
++	}
+ 	if (message->hasOutLayout()) {
+ 		result.flags |= Flag::OutLayout;
+ 	}
+diff --git a/Telegram/SourceFiles/history/view/history_view_bottom_info.h b/Telegram/SourceFiles/history/view/history_view_bottom_info.h
+index 24c41ae..3147d43 100644
+--- a/Telegram/SourceFiles/history/view/history_view_bottom_info.h
++++ b/Telegram/SourceFiles/history/view/history_view_bottom_info.h
+@@ -48,6 +48,7 @@ public:
+ 			Ephemeral      = 0x1000,
+ 			Updated        = 0x2000,
+ 			FullDate       = 0x4000,
++			Deleted        = 0x8000,
+ 			//Unread, // We don't want to pass and update it in Date for now.
+ 		};
+ 		friend inline constexpr bool is_flag_type(Flag) { return true; };
+diff --git a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+index 8f602bf..394fa33 100644
+--- a/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_context_menu.cpp
+@@ -51,6 +51,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_session.h"
+ #include "data/data_stories.h"
+ #include "data/data_user.h"
++#include "extras/extras_menu.h"
+ #include "history/view/controls/history_view_suggest_options.h"
+ #include "history/view/media/menu/history_view_poll_menu.h"
+ #include "history/view/media/history_view_media.h"
+@@ -1952,6 +1953,9 @@ void FillContextMenuItems(
+ 
+ 	AddCopyLinkAction(result, link);
+ 	AddMessageActions(result, request, list);
++	if (item && request.selectedItems.empty()) {
++		Extras::FillMessageMenu(result, item);
++	}
+ 
+ 	const auto wasAmount = result->items().size();
+ 	if (const auto textItem = view ? view->textItem() : item) {
+diff --git a/Telegram/SourceFiles/info/profile/info_profile_actions.cpp b/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
+index ca9995c..68059fc 100644
+--- a/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
++++ b/Telegram/SourceFiles/info/profile/info_profile_actions.cpp
+@@ -51,6 +51,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_saved_sublist.h"
+ #include "data/data_session.h"
+ #include "data/data_user.h"
++#include "extras/extras_dc.h"
++#include "extras/extras_text.h"
+ #include "dialogs/ui/dialogs_layout.h"
+ #include "dialogs/ui/dialogs_message_view.h"
+ #include "history/view/reactions/history_view_reactions_list.h"
+@@ -1908,6 +1910,15 @@ BlockPart DetailsFiller::makeInfo() {
+ 			SetupAboutPeerIdDrag(about.text, _peer);
+ 		}
+ 	}
++	{
++		// Shown only if the DC is known and the option is turned on.
++		auto label = rpl::producer<QString>(
++			rpl::single(Extras::Text::DcLabel()));
++		addInfoOneLine(
++			std::move(label),
++			Extras::DcValue(_peer),
++			tr::lng_context_copy_text(tr::now));
++	}
+ 	raw->toggleOn(tracker.atLeastOneShownValue());
+ 	raw->finishAnimating();
+ 
+diff --git a/Telegram/SourceFiles/main/main_session.cpp b/Telegram/SourceFiles/main/main_session.cpp
+index dc16da9..64d7122 100644
+--- a/Telegram/SourceFiles/main/main_session.cpp
++++ b/Telegram/SourceFiles/main/main_session.cpp
+@@ -40,6 +40,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_story_drafts.h"
+ #include "data/data_story_edit_sources.h"
+ #include "data/data_user.h"
++#include "extras/extras_session.h"
+ #include "history/view/reactions/history_view_reactions_strip.h"
+ #include "history/history.h"
+ #include "history/history_item.h"
+@@ -142,6 +143,7 @@ Session::Session(
+ , _locationPickers(std::make_unique<Data::LocationPickers>())
+ , _credits(std::make_unique<Data::Credits>(this))
+ , _wallet(std::make_unique<Wallet::Session>(this))
++, _extras(std::make_unique<Extras::SessionExtras>(this))
+ , _promoSuggestions(std::make_unique<Data::PromoSuggestions>(this, [=] {
+ 	using State = Data::SetupEmailState;
+ 	if (_promoSuggestions->setupEmailState() == State::Setup
+diff --git a/Telegram/SourceFiles/main/main_session.h b/Telegram/SourceFiles/main/main_session.h
+index 3d045ca..5fc4fd1 100644
+--- a/Telegram/SourceFiles/main/main_session.h
++++ b/Telegram/SourceFiles/main/main_session.h
+@@ -89,6 +89,10 @@ namespace Wallet {
+ class Session;
+ } // namespace Wallet
+ 
++namespace Extras {
++class SessionExtras;
++} // namespace Extras
++
+ namespace Main {
+ 
+ class Account;
+@@ -173,6 +177,9 @@ public:
+ 	[[nodiscard]] Data::EphemeralMessages &ephemeralMessages() const {
+ 		return *_ephemeralMessages;
+ 	}
++	[[nodiscard]] Extras::SessionExtras &extras() const {
++		return *_extras;
++	}
+ 	[[nodiscard]] Data::TopPeers &topPeers() const {
+ 		return *_topPeers;
+ 	}
+@@ -356,6 +363,7 @@ private:
+ 	const std::unique_ptr<Data::LocationPickers> _locationPickers;
+ 	const std::unique_ptr<Data::Credits> _credits;
+ 	const std::unique_ptr<Wallet::Session> _wallet;
++	const std::unique_ptr<Extras::SessionExtras> _extras;
+ 	const std::unique_ptr<Data::PromoSuggestions> _promoSuggestions;
+ 	const std::unique_ptr<Data::Passkeys> _passkeys;
+ 	const std::unique_ptr<Settings::FaqSuggestions> _faqSuggestions;
+diff --git a/Telegram/SourceFiles/settings/sections/settings_advanced.cpp b/Telegram/SourceFiles/settings/sections/settings_advanced.cpp
+index 427339e..470f93a 100644
+--- a/Telegram/SourceFiles/settings/sections/settings_advanced.cpp
++++ b/Telegram/SourceFiles/settings/sections/settings_advanced.cpp
+@@ -25,6 +25,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "core/update_checker.h"
+ #include "data/data_auto_download.h"
+ #include "data/data_session.h"
++#include "extras/extras_settings_box.h"
++#include "extras/extras_text.h"
+ #include "export/export_manager.h"
+ #include "info/downloads/info_downloads_widget.h"
+ #include "info/info_memento.h"
+@@ -1331,6 +1333,21 @@ void BuildExportSection(SectionBuilder &builder) {
+ 		.onClick = [showOther] { showOther(Experimental::Id()); },
+ 		.keywords = { u"experimental"_q, u"beta"_q, u"features"_q },
+ 	});
++
++	builder.addButton({
++		.id = u"advanced/extras"_q,
++		.title = rpl::single(Extras::Text::SettingsTitle()),
++		.icon = { &st::menuIconExperimental },
++		.onClick = [=] {
++			controller->show(Box(Extras::SettingsBox, controller));
++		},
++		.keywords = {
++			u"extras"_q,
++			u"plugins"_q,
++			u"deleted"_q,
++			u"dc"_q,
++		},
++	});
+ }
+ 
+ void BuildScreenReaderSection(SectionBuilder &builder) {
+diff --git a/Telegram/SourceFiles/storage/storage_account.h b/Telegram/SourceFiles/storage/storage_account.h
+index 384c0fd..81c3cdd 100644
+--- a/Telegram/SourceFiles/storage/storage_account.h
++++ b/Telegram/SourceFiles/storage/storage_account.h
+@@ -185,6 +185,10 @@ public:
+ 	void readSearchSuggestions();
+ 
+ 	void writeSelf();
++	// Writes the pending prefs right now instead of the delayed write.
++	void flushPrefs() {
++		writePrefs();
++	}
+ 
+ 	// Read self is special, it can't get session from account, because
+ 	// it is not really there yet - it is still being constructed.
+diff --git a/Telegram/SourceFiles/window/window_main_menu.cpp b/Telegram/SourceFiles/window/window_main_menu.cpp
+index 2913034..4fa7d38 100644
+--- a/Telegram/SourceFiles/window/window_main_menu.cpp
++++ b/Telegram/SourceFiles/window/window_main_menu.cpp
+@@ -27,6 +27,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_session.h"
+ #include "data/data_stories.h"
+ #include "data/data_user.h"
++#include "extras/extras_settings_box.h"
++#include "extras/extras_text.h"
++#include "extras/plugins/extras_plugins.h"
+ #include "info/profile/info_profile_badge.h"
+ #include "info/profile/info_profile_emoji_status_panel.h"
+ #include "info/profile/info_profile_icon.h"
+@@ -49,6 +52,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "tde2e/tde2e_api.h"
+ #include "tde2e/tde2e_integration.h"
+ #include "ui/boxes/confirm_box.h"
++#include "ui/layers/generic_box.h"
+ #include "ui/chat/chat_theme.h"
+ #include "ui/controls/swipe_handler.h"
+ #include "ui/controls/userpic_button.h"
+@@ -801,6 +805,18 @@ void MainMenu::setupMenu() {
+ 	)->setClickedCallback([=] {
+ 		controller->showSettings();
+ 	});
++	addAction(
++		rpl::single(Extras::Text::SettingsTitle()),
++		{ &st::menuIconExperimental }
++	)->setClickedCallback([=] {
++		controller->show(Box(Extras::SettingsBox, controller));
++	});
++	for (auto &action : Extras::Plugins::Host::Instance().mainMenuActions()) {
++		addAction(
++			rpl::single(action.title),
++			{ &st::menuIconManage }
++		)->setClickedCallback(std::move(action.callback));
++	}
+ 
+ 	_nightThemeToggle = addAction(
+ 		tr::lng_menu_night_mode(),
+diff --git a/docs/extras.md b/docs/extras.md
+new file mode 100644
+index 0000000..8558da5
+--- /dev/null
++++ b/docs/extras.md
+@@ -0,0 +1,195 @@
++# Расширения (Extras) для Telegram Desktop
++
++Модуль `Telegram/SourceFiles/extras/` добавляет в клиент четыре вещи и не меняет
++остальной интерфейс: всё встроено в существующие экраны родными виджетами.
++
++| Возможность | Где в интерфейсе |
++|---|---|
++| Удалённые сообщения остаются в чате с пометкой «удалено» | пометка стоит перед временем сообщения |
++| Сохранение одноразовых (с таймером просмотра) фото, видео и голосовых | Настройки → Дополнительно → Расширения; пункт в контекстном меню сообщения |
++| Дата-центр (DC) аккаунта и собеседников | строка «DC» в профиле |
++| Плагины с импортом из файла | главное меню → Расширения; Настройки → Дополнительно → Расширения |
++
++## Сборка
++
++В архиве с исходниками нет git-сабмодулей (`lib_ui`, `lib_base`, `lib_tl`,
++`ThirdParty/*` и других), поэтому собирать нужно из полного клона:
++
++```
++git clone --recursive https://github.com/telegramdesktop/tdesktop.git
++cd tdesktop
++git apply /путь/к/tdesktop-extras.patch
++```
++
++Патч сделан от версии 7.5.1 (файл `Telegram/SourceFiles/core/version.h`). Если
++ваш клон новее, часть кусков может потребовать ручного переноса.
++
++Дальше сборка идёт по `docs/building-win.md`, `docs/building-linux.md` или
++`docs/building-mac.md`. Новые файлы уже добавлены в `Telegram/CMakeLists.txt`,
++других изменений в сборке нет. Нужны собственные `TDESKTOP_API_ID` и
++`TDESKTOP_API_HASH` (см. `docs/api_credentials.md`).
++
++Форк нужно распространять под GPLv3 вместе с исходным кодом и соблюдать условия
++Telegram API (`https://core.telegram.org/api/terms`). Не выдавайте форк за
++официальное приложение.
++
++## Удалённые сообщения
++
++Когда сервер сообщает, что сообщение удалено (удалил собеседник, администратор,
++или вы сами с другого устройства), клиент не уничтожает его, а оставляет в
++истории и ставит пометку. Сообщение, которое клиент не успел получить, показать
++нельзя.
++
++- Для каждого полученного сообщения запоминается его исходное TL-представление
++  (в памяти, последние 20 000 штук). При удалении оно записывается в
++  зашифрованное хранилище аккаунта (`Storage::Account::writePref`, ключ
++  `extras_deleted_v1`, не больше 16 МБ) сразу, без отложенной записи, поэтому
++  после перезапуска или падения сообщение
++  снова появляется в чате: при подгрузке истории оно подмешивается в ответ
++  сервера на своё место по id.
++- Фото и файлы показываются, если они ещё лежат в локальном кэше клиента или
++  сервер ещё отдаёт их. Сами файлы модуль не сохраняет.
++- Сообщения, которые вы удаляете из интерфейса сами, удаляются как обычно и из
++  журнала тоже. «Очистить историю» убирает и сохранённые копии этого чата.
++- Сообщения с таймером автоудаления (`ttlDestroyAt`) и служебные сообщения не
++  сохраняются.
++- У сохранённого сообщения не работают «Ответить», «Переслать», «Изменить»,
++  реакции: сервер его уже не знает. Меню для таких сообщений пока не
++  фильтруется.
++- Включается и выключается в настройках («Сохранять удалённые сообщения»,
++  по умолчанию включено).
++- В `log.txt` пишутся строки `Extras: ...` (сохранено, загружено, показано,
++  не удалось разобрать), по ним видно, на каком шаге что-то теряется.
++
++## Одноразовые медиа
++
++Входящие фото, видео и голосовые с таймером просмотра ведут себя как обычные:
++
++- переключатель «Одноразовые медиа как обычные» (по умолчанию **включён**): клиент
++  не закрывает их «обложкой», не ставит таймер и никогда не отправляет серверу
++  отметку «просмотрено». Сервер удаляет такое медиа только после этой отметки,
++  поэтому оно остаётся в чате и после перезапуска. Если открыть его на другом
++  устройстве, сервер удалит его и здесь; уже просмотренные и сгоревшие раньше
++  вернуть нельзя;
++- переключатель «Сохранять одноразовые медиа» (по умолчанию выключен) дополнительно
++  скачивает копию в `<папка загрузок>/Self-destructing/` сразу после получения;
++- пункт «Сохранить одноразовое медиа» в контекстном меню сообщения работает всегда.
++
++Отправитель не получает уведомления об открытии. Он слал медиа в расчёте на
++одноразовый просмотр, имейте это в виду.
++
++## Дата-центр
++
++- Для вашего аккаунта показывается главный DC соединения.
++- Для остальных DC определяется по фото профиля (файлы лежат в DC владельца), то
++  есть строка появляется, только если у человека или чата есть фото.
++- Соответствие городам: DC1 и DC3 — Майами, DC2 и DC4 — Амстердам, DC5 —
++  Сингапур.
++
++## Плагины
++
++Плагин — нативная библиотека (`.dll`, `.so` или `.dylib`) с C ABI. Один файл,
++одна платформа. Формат стабилен независимо от компилятора и версии Qt: через
++границу ходят только простые структуры и указатели на функции.
++
++**Плагин выполняется внутри приложения с полным доступом к аккаунту и файлам.**
++Перед импортом клиент показывает предупреждение. Ставьте только то, чему
++доверяете.
++
++### Установка
++
++Настройки → Дополнительно → Расширения → «Импортировать плагин…». Клиент
++копирует выбранный файл, один раз загружает копию, чтобы прочитать описание,
++выгружает и устанавливает ровно эту копию в `tdata/plugins/<id>/`. Затем плагин
++запускается. Состояние (включён/выключен) и настройки плагинов хранятся в
++зашифрованных настройках приложения.
++
++- Выключение останавливает плагин сразу (вызывается `shutdown`, его пункты
++  меню и подписки убираются). Сама библиотека остаётся в памяти до выхода.
++- Удаление стирает папку плагина. Если файл занят (Windows), он удалится при
++  следующем запуске.
++- Чтобы заменить плагин новой версией: удалить, перезапустить, импортировать.
++- Пункты главного меню от плагина появляются при следующем открытии окна
++  (после перезапуска, если плагин импортирован в этой сессии).
++
++### API (версия 1)
++
++Заголовок: `Telegram/SourceFiles/extras/plugins/sdk/tgx_plugin.h`. Плагин
++экспортирует одну функцию:
++
++```c
++const TgxPluginVTable *tgx_plugin_get(uint32_t host_api_version);
++```
++
++Она возвращает описание плагина (`id`, имя, версия, автор, описание) и функции
++`init(host, self)` / `shutdown()`. Через таблицу `TgxHostApi` плагину доступно:
++
++| Функция | Что делает |
++|---|---|
++| `log` | запись в лог клиента |
++| `show_toast` | всплывающее уведомление |
++| `get_setting` / `set_setting` | хранилище «ключ — значение» для плагина |
++| `subscribe` | события `TGX_EVENT_MESSAGE_NEW` и `TGX_EVENT_MESSAGE_DELETED` (текст, id чата, id сообщения, флаги) |
++| `add_message_action` | пункт в контекстном меню сообщения |
++| `add_main_menu_action` | пункт в главном меню |
++| `set_palette_color` | замена цвета палитры интерфейса по имени ключа темы (`msgOutBg`, `windowBg` и т. д.), формат `0xRRGGBBAA` |
++| `native_handle` | неустойчивый доступ к `QWidget*` главного окна (нужна та же сборка Qt) |
++
++Все функции вызываются только из главного потока: из `init`, колбэков событий и
++колбэков пунктов меню. Из `shutdown` обращаться к клиенту нельзя.
++
++`peer_id` и `from_id` — внутренние идентификаторы клиента: номер =
++`value & 0xFFFFFFFFFFFF`, тип = `(value >> 48) & 0xFF` (0 — пользователь,
++1 — группа, 2 — канал).
++
++### Пример и отладка без клиента
++
++В `Telegram/SourceFiles/extras/plugins/sdk/example/`:
++
++- `hello_plugin.cpp` — плагин, который подписывается на события, добавляет пункт
++  в контекстное и главное меню, хранит счётчик запусков и меняет цвет пузырей;
++- `mock_host.cpp` — заменитель клиента: загружает библиотеку, подаёт события и
++  «нажимает» пункты меню, чтобы можно было отлаживать плагин без сборки клиента.
++
++```
++g++ -std=c++17 -O2 -fPIC -fvisibility=hidden -shared hello_plugin.cpp -o hello_plugin.so
++g++ -std=c++17 mock_host.cpp -o mock_host -ldl
++./mock_host ./hello_plugin.so
++```
++
++(Есть и `CMakeLists.txt`. На Windows используйте MSVC или MinGW и расширение
++`.dll`.)
++
++## Что изменено в существующих файлах
++
++| Файл | Зачем |
++|---|---|
++| `main/main_session.{h,cpp}` | компонент `Extras::SessionExtras` на каждую сессию |
++| `data/data_session.cpp` | удержание сообщений при серверном удалении; запись TL при редактировании |
++| `data/data_histories.cpp` | забывание сообщений при ручном удалении и очистке истории |
++| `history/history.cpp` | запись TL при создании сообщения; подмешивание сохранённых в `addOlderSlice` / `addNewerSlice` |
++| `history/history_item.cpp` | одноразовые медиа создаются как обычные и не помечаются прочитанными |
++| `storage/storage_account.h` | `flushPrefs()`: немедленная запись настроек аккаунта |
++| `history/view/history_view_bottom_info.{h,cpp}` | пометка «удалено» |
++| `history/view/history_view_context_menu.cpp` | пункты расширений в меню сообщения |
++| `info/profile/info_profile_actions.cpp` | строка DC |
++| `settings/sections/settings_advanced.cpp`, `window/window_main_menu.cpp` | входы в настройки расширений |
++| `core/application.cpp` | запуск и остановка модуля |
++| `Telegram/CMakeLists.txt` | новые файлы |
++
++## Тесты
++
++- `extras/tests/extras_merge_test.cpp` проверяет диапазоны ids и слияние
++  подмешиваемых сообщений (`g++ -std=c++20 extras_merge_test.cpp && ./a.out`).
++- Пример плагина и заглушка клиента собираются без предупреждений
++  (`-Wall -Wextra`) и проходят цикл init → события → клики → shutdown → init.
++
++## Известные ограничения
++
++- Интеграционный код (всё, что трогает Qt и классы клиента) написан по исходникам
++  7.5.1 и сверен с ними, но не компилировался: в среде, где он писался, не было
++  зависимостей клиента. Ожидайте, что первая сборка потребует мелких правок.
++- Папка для одноразовых медиа выбирается по умолчанию; поле
++  `selfDestructingFolder` в настройках есть, интерфейса для него нет.
++- События плагинов пока только «новое» и «удалённое» сообщение; отправки
++  сообщений из плагина в API нет.
